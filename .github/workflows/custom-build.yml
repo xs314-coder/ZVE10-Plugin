@@ -202,6 +202,8 @@ jobs:
           -DZVP_FEAT_FILTER_LOG=$(to_onoff "$F_FILTER_LOG")
           -DZVP_FEAT_REC_LOCK=$(to_onoff "$F_REC_LOCK")
           -DZVP_FEAT_CRAW=$(to_onoff "$F_CRAW")
+          -DZVP_ENABLE_RAW14_PATCH=OFF
+          -DZVP_ENABLE_AWB_PATCH=OFF
           EOF
           )"
             FEAT_ARGS="$(echo "$FEAT_ARGS" | tr '\n' ' ')"
@@ -229,6 +231,24 @@ jobs:
             ${{ steps.flags.outputs.arm_args }} > cmake-arm-config.log 2>&1 || rc=$?
           cat cmake-arm-config.log
           [ "$rc" -eq 0 ] || exit "$rc"
+          if [ "${{ inputs.profile }}" = "CUSTOM" ]; then
+            grep -x 'ZVP_ENABLE_RAW14_PATCH:BOOL=OFF' build-arm/CMakeCache.txt
+            grep -x 'ZVP_ENABLE_AWB_PATCH:BOOL=OFF' build-arm/CMakeCache.txt
+            for patch in ZVP_ENABLE_RAW14_PATCH ZVP_ENABLE_AWB_PATCH; do
+              grep -Fq -- "-D${patch}=0" build-arm/build.ninja
+              if grep -Fq -- "-D${patch}=1" build-arm/build.ninja; then
+                echo "Unexpected enabled runtime patch: ${patch}" >&2
+                exit 1
+              fi
+            done
+            {
+              grep -x 'ZVP_ENABLE_RAW14_PATCH:BOOL=OFF' build-arm/CMakeCache.txt
+              grep -x 'ZVP_ENABLE_AWB_PATCH:BOOL=OFF' build-arm/CMakeCache.txt
+              echo "Generated ARM build definitions: ZVP_ENABLE_RAW14_PATCH=0, ZVP_ENABLE_AWB_PATCH=0"
+            } > runtime-patch-verify.log
+          else
+            echo "Runtime patch exclusion applies only to CUSTOM." > runtime-patch-verify.log
+          fi
           cmake --build build-arm --target zve10plugin -j"$(nproc)"
 
       - name: Verify ELF / ARMv7 soft-float / GLIBC <= 2.11.2 ABI
@@ -265,6 +285,9 @@ jobs:
 
           Resolved Features:
           ${FEAT_LINE}
+
+          Runtime Patch Verification:
+          $(cat runtime-patch-verify.log)
 
           ABI Verification:
           $(cat abi-verify.log)
