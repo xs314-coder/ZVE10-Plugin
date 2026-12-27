@@ -15,13 +15,14 @@ static int read_mock(const char *path, void *buf, size_t cap, size_t *size)
         memcpy(buf, v2, *size);
         return 0;
     }
-    if (!strcmp(path, PHOTO_LIBRARY)) {
+    if (!strcmp(path, PHOTO_STORE)) {
         if (!used) return -ENOENT;
         assert(cap >= used);
         *size = used;
         memcpy(buf, library, used);
         return 0;
     }
+    if (!strcmp(path, PHOTO_LIBRARY)) return -ENOENT;
     assert(cap >= sizeof(photo));
     *size = sizeof(photo);
     memcpy(buf, !strcmp(path, ZVP_LUT_CFG_PATH) ? &normal : &photo, *size);
@@ -31,7 +32,7 @@ static int read_mock(const char *path, void *buf, size_t cap, size_t *size)
 static int write_mock(const char *dir, const char *path, const void *buf, size_t size)
 {
     assert(!strcmp(dir, ZVP_LUT_DIR_PATH));
-    if (!strcmp(path, PHOTO_LIBRARY)) {
+    if (!strcmp(path, PHOTO_STORE)) {
         if (fail_write) return -EIO;
         assert(size <= sizeof(library));
         memcpy(library, buf, size);
@@ -69,7 +70,7 @@ int main(void)
     };
     const char *source[] = {"fuji-cc","fuji-astia","fuji-nc","fuji-eterna",
         "hasselblad-natural","ricoh-gr-pos","leica-m8","fuji-nn"};
-    const char *mr[] = {"MR ", "M1 ", "M2 ", "M3 ", "M4 ", "M4*", "M4*", "M2*"};
+    const char *mr[] = {"MR ", "关灯", "M2 ", "M3 ", "M4 ", "M4*", "M4*", "M2*"};
     for (unsigned s = 1; s <= 8; ++s) {
         assert(strstr(zvp_photo_hint(&lut, s), mr[s-1]));
         const size_t stride = ZVP_LUT_BUNDLE_ENTRY_V2;
@@ -106,19 +107,48 @@ int main(void)
     assert(!zvp_photo_toggle(&lut) && !lut.photo_mode && lut.active_sel == 0);
     assert(lut.adjust[1].strength10 == 3 && !lut.favorite_count && normal.crc32 == before);
     assert(!load_photo_bundle(&lut));
-    assert(lut.active_sel == 3 && lut.photo_order[2] == 3);
+    assert(lut.active_sel == 3 && lut.photo_order[4] == 3);
+    assert(strstr(zvp_photo_hint(&lut, 2), "1/250") && !strstr(zvp_photo_hint(&lut, 2), "TTL"));
     assert(!zvp_photo_manage(&lut, PHOTO_RENAME, "Night-1", 0));
     assert(!zvp_photo_manage(&lut, PHOTO_UP, NULL, 0));
-    assert(lut.photo_order[1] == 3 && lut.photo_order[2] == 2);
+    assert(lut.photo_order[3] == 3 && lut.photo_order[4] == 6);
     assert(!load_photo_bundle(&lut) && !strcmp(lut.look_names[3], "Night-1"));
-    assert(lut.photo_order[1] == 3 && lut.favorite[3] && lut.adjust[3].strength10 == 5);
+    assert(lut.photo_order[3] == 3 && lut.favorite[3] && lut.adjust[3].strength10 == 5);
     fail_write = true;
-    assert(zvp_photo_manage(&lut, PHOTO_DOWN, NULL, 0) != 0 && lut.photo_order[1] == 3);
+    assert(zvp_photo_manage(&lut, PHOTO_DOWN, NULL, 0) != 0 && lut.photo_order[3] == 3);
     fail_write = false;
     assert(zvp_photo_manage(&lut, PHOTO_DELETE, NULL, 0) != 0);
     assert(zvp_photo_manage(&lut, PHOTO_RENAME, "", 0) != 0);
     assert(!zvp_photo_manage(&lut, PHOTO_DOWN, NULL, 0));
-    assert(lut.photo_order[2] == 3 && normal.crc32 == before);
+    assert(lut.photo_order[4] == 3 && normal.crc32 == before);
+    const uint8_t expected[] = {1,5,2,6,3,4,7,8};
+    assert(!memcmp(lut.photo_order, expected, sizeof(expected)));
+    assert(!zvp_photo_manage(&lut, PHOTO_TOP, NULL, 0));
+    assert(lut.photo_order[0] == 3 && lut.photo_order[1] == 1);
+    assert(!zvp_photo_manage(&lut, PHOTO_LOCK, NULL, 0));
+    assert(!load_photo_bundle(&lut) && lut.num_slots == 9 && zvp_photo_locked(&lut, 3));
+    assert(zvp_lut_set_param_value(&lut, ZVP_LUT_PARAM_GRAIN, 2) == -EPERM);
+    assert(zvp_lut_reset_current_adjust(&lut, true) == -EPERM);
+    assert(zvp_lut_reset_fine_tune_draft(&lut) == -EPERM);
+    assert(zvp_photo_manage(&lut, PHOTO_RENAME, "Oops", 0) == -EPERM);
+    assert(lut.adjust[3].strength10 == 5 && !zvp_photo_locked(&lut, 2));
+    zvp_photo_file_t backup;
+    assert(!zvp_photo_pack(&lut, &backup));
+    assert(!zvp_photo_manage(&lut, PHOTO_LOCK, NULL, 0));
+    assert(!zvp_photo_manage(&lut, PHOTO_RENAME, "New", 0));
+    backup.order[0] ^= 1;
+    assert(zvp_photo_restore(&lut, &backup) != 0 && !strcmp(lut.look_names[3], "New"));
+    backup.order[0] ^= 1;
+    fail_write = true;
+    assert(zvp_photo_manage(&lut, PHOTO_LOCK, NULL, 0) != 0 && !zvp_photo_locked(&lut, 3));
+    fail_write = false;
+    assert(!photo_unpack(&lut, &backup) && zvp_photo_locked(&lut, 3));
+    assert(!strcmp(lut.look_names[3], "Night-1") && lut.favorite[3]);
+    assert(normal.crc32 == before);
+    backup.order[0] = backup.order[1];
+    backup.crc = zvp_lut_crc32(&backup, offsetof(zvp_photo_file_t, crc));
+    assert(photo_unpack(&lut, &backup) != 0 && lut.photo_order[0] == 3);
+    puts("Eight presets: pin, lock, backup round-trip, invalid order and write failure passed");
     puts("Photo P01-P08: defaults, hints, invalid CRC, isolated edits and favorites passed");
     return 0;
 }

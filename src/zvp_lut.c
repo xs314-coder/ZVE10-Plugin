@@ -828,12 +828,15 @@ static void load_cfg_from_disk(zvp_lut_ctx_t *ctx)
     lut_refresh_favorite_flags(ctx);
 }
 
+static int photo_save(zvp_lut_ctx_t *ctx);
+
 static int save_cfg_to_disk(zvp_lut_ctx_t *ctx)
 {
     if (!ctx || !ctx->ops.atomic_write_file || !ctx->bundle_ready) {
         return -ENOSYS;
     }
 
+    if (ctx->photo_mode) return photo_save(ctx);
     zvp_lut_cfg_disk_t *cfg = (zvp_lut_cfg_disk_t *)calloc(1u, sizeof(zvp_lut_cfg_disk_t));
     if (!cfg) {
         return -ENOMEM;
@@ -864,7 +867,7 @@ static int save_cfg_to_disk(zvp_lut_ctx_t *ctx)
     cfg->fav_reserved[0] = (ctx->active_embed_kind == 4u) ? (uint8_t)ZVP_LUT_CFG_FLAG_LEGACY_V1 : 0u;
     cfg->crc32 = zvp_lut_crc32(cfg, sizeof(*cfg) - sizeof(cfg->crc32));
 
-    int rc = ctx->ops.atomic_write_file(ZVP_LUT_DIR_PATH, ctx->photo_mode ? PHOTO_CFG : ZVP_LUT_CFG_PATH, cfg, sizeof(*cfg));
+    int rc = ctx->ops.atomic_write_file(ZVP_LUT_DIR_PATH, ZVP_LUT_CFG_PATH, cfg, sizeof(*cfg));
     free(cfg);
     ctx->last_cfg_rc = rc;
     if (rc == 0) {
@@ -1963,7 +1966,7 @@ static const struct {
     {"fuji-cc", ZVP_TR("日常胶片","Daily","Daily","Daily","Daily","Daily","Daily"),
      "P01  MR  A  F2.8  AUTO  ISO AUTO\nAWB   EV 0   Flash OFF", 7,0,-1,1,0,0,0,0},
     {"fuji-astia", ZVP_TR("清透人像","Portrait","Portrait","Portrait","Portrait","Portrait","Portrait"),
-     "P02  M1  M  F2.8  1/125  ISO 400\n5000K   TTL -0.7", 7,-1,-2,1,0,0,-1,0},
+     ZVP_TR("P02  A  F2.8  ISO AUTO  AWB\n日间人像  关灯  快门建议 1/250 或更快","P02 A F2.8 No flash","P02 A F2.8","P02 A F2.8","P02 A F2.8","P02 A F2.8","P02 A F2.8"), 7,-1,-2,1,0,0,-1,0},
     {"fuji-nc", ZVP_TR("复古直闪","Flash","Flash","Flash","Flash","Flash","Flash"),
      "P03  M2  M  F4  1/125  ISO 400\n5200K   TTL 0", 8,1,-2,0,1,0,0,1},
     {"fuji-eterna", ZVP_TR("夜幕电影","Night","Night","Night","Night","Night","Night"),
@@ -2017,6 +2020,8 @@ static int photo_read_index(const zvp_lut_ctx_t *ctx, photo_index_t *idx)
         memset(idx, 0, sizeof(*idx));
         idx->magic = 0x3158505a;
         for (unsigned i = 0; i < ZVP_LUT_VISIBLE_LOOKS; ++i) idx->order[i] = (uint8_t)(i+1);
+        const uint8_t order[] = {1,5,2,6,3,4,7,8};
+        memcpy(idx->order, order, sizeof(order));
         return 0;
     }
     if (rc) return rc;
@@ -2055,45 +2060,134 @@ static int photo_load_index(zvp_lut_ctx_t *ctx)
     return rc;
 }
 
+_Static_assert(PHOTO_COUNT == 8, "photo file layout");
+#define PHOTO_STORE ZVP_LUT_DIR_PATH "/photo8.dat"
+
+bool zvp_photo_locked(const zvp_lut_ctx_t *ctx, unsigned s)
+{
+    return ctx && ctx->photo_mode && s && s <= PHOTO_COUNT && (ctx->photo_locks & (1u << (s-1)));
+}
+
+int zvp_photo_pack(const zvp_lut_ctx_t *ctx, zvp_photo_file_t *out)
+{
+    if (!ctx || !ctx->photo_mode || ctx->num_slots != PHOTO_COUNT+1 || !out) return -EINVAL;
+    memset(out, 0, sizeof(*out));
+    out->magic = 0x3150385au;
+    out->digest = ctx->bundle_digest;
+    out->selected = (uint8_t)ctx->active_sel;
+    out->locks = ctx->photo_locks;
+    memcpy(out->order, ctx->photo_order, PHOTO_COUNT);
+    for (unsigned i = 0; i < PHOTO_COUNT; ++i) {
+        unsigned s = i+1;
+        if (ctx->favorite[s]) out->favorites |= (uint8_t)(1u << i);
+        memcpy(out->slots[i].name, ctx->look_names[s], ZVP_LUT_NAME_BYTES);
+        out->slots[i].adjust = ctx->adjust[s];
+        out->slots[i].ext = ctx->ext_adjust[s];
+        out->slots[i].sharp = ctx->sharpness[s];
+        out->slots[i].grain = ctx->grain[s];
+        out->slots[i].soft = ctx->soft[s];
+    }
+    out->crc = zvp_lut_crc32(out, offsetof(zvp_photo_file_t, crc));
+    return 0;
+}
+
+static int photo_unpack(zvp_lut_ctx_t *ctx, const zvp_photo_file_t *f)
+{
+    if (!ctx || !ctx->photo_mode || !f || ctx->num_slots != PHOTO_COUNT+1 ||
+        f->magic != 0x3150385au || f->digest != ctx->bundle_digest ||
+        f->selected > PHOTO_COUNT || f->reserved ||
+        f->crc != zvp_lut_crc32(f, offsetof(zvp_photo_file_t, crc))) return -EINVAL;
+    unsigned seen = 0;
+    for (unsigned i = 0; i < PHOTO_COUNT; ++i) {
+        unsigned id = f->order[i];
+        if (!id || id > PHOTO_COUNT || (seen & (1u << id)) ||
+            validate_utf8_cstr((const uint8_t *)f->slots[i].name, ZVP_LUT_NAME_BYTES, NULL, 0) ||
+            !zvp_lut_adjust_valid(f->slots[i].adjust) || !zvp_lut_ext_adjust_valid(&f->slots[i].ext) ||
+            !zvp_lut_sharpness_valid(f->slots[i].sharp) || !zvp_lut_grain_valid(f->slots[i].grain) ||
+            !zvp_lut_soft_valid(f->slots[i].soft)) return -EINVAL;
+        seen |= 1u << id;
+    }
+    ctx->photo_locks = f->locks;
+    ctx->active_sel = f->selected;
+    memcpy(ctx->photo_order, f->order, PHOTO_COUNT);
+    memset(ctx->favorite_ids, 0, sizeof(ctx->favorite_ids));
+    ctx->favorite_count = 0;
+    for (unsigned i = 0; i < PHOTO_COUNT; ++i) {
+        unsigned s = i+1;
+        if (f->favorites & (1u << i))
+            memcpy(ctx->favorite_ids[ctx->favorite_count++], ctx->look_ids[s], ZVP_LUT_ID_BYTES);
+        memcpy(ctx->look_names[s], f->slots[i].name, ZVP_LUT_NAME_BYTES);
+        ctx->adjust[s] = f->slots[i].adjust;
+        ctx->ext_adjust[s] = f->slots[i].ext;
+        ctx->sharpness[s] = f->slots[i].sharp;
+        ctx->grain[s] = f->slots[i].grain;
+        ctx->soft[s] = f->slots[i].soft;
+    }
+    lut_refresh_favorite_flags(ctx);
+    return 0;
+}
+
+static int photo_save(zvp_lut_ctx_t *ctx)
+{
+    zvp_photo_file_t file;
+    int rc = zvp_photo_pack(ctx, &file);
+    if (!rc) rc = ctx->ops.atomic_write_file(ZVP_LUT_DIR_PATH, PHOTO_STORE, &file, sizeof(file));
+    ctx->last_cfg_rc = rc;
+    if (!rc) ctx->cfg_dirty = false;
+    return rc;
+}
+
+int zvp_photo_restore(zvp_lut_ctx_t *ctx, const zvp_photo_file_t *file)
+{
+    if (!ctx || !ctx->photo_mode || ctx->fine_editing || !ctx->ops.atomic_write_file) return -EINVAL;
+    zvp_photo_file_t before;
+    int rc = zvp_photo_pack(ctx, &before);
+    if (rc) return rc;
+    rc = photo_unpack(ctx, file);
+    if (rc) return rc;
+    ctx->active_sel = before.selected;
+    rc = zvp_lut_restore_active_slot(ctx);
+    if (!rc) rc = photo_save(ctx);
+    if (rc) {
+        (void)photo_unpack(ctx, &before);
+        if (zvp_lut_restore_active_slot(ctx)) return -EIO;
+    }
+    return rc;
+}
+
 int zvp_photo_manage(zvp_lut_ctx_t *ctx, int action, const char *name, unsigned mr)
 {
+    (void)mr;
     if (!ctx || !ctx->photo_mode || !ctx->ops.atomic_write_file) return -EINVAL;
     unsigned s = ctx->active_sel;
-    if (!s || s >= ctx->num_slots) return -EINVAL;
-    (void)mr;
-    photo_index_t *idx = malloc(sizeof(*idx));
-    if (!idx) return -ENOMEM;
-    int rc = photo_read_index(ctx, idx);
-    if (rc) goto done;
-    if (action == PHOTO_RENAME) {
-        if (!name || !*name || strlen(name) >= ZVP_LUT_NAME_BYTES) {
-            rc = -EINVAL;
-            goto done;
+    if (!s || s > PHOTO_COUNT) return -EINVAL;
+    zvp_photo_file_t before;
+    if (zvp_photo_pack(ctx, &before)) return -EINVAL;
+    if (action == PHOTO_LOCK) {
+        ctx->photo_locks ^= (uint8_t)(1u << (s-1));
+    } else if (action == PHOTO_RENAME) {
+        if (zvp_photo_locked(ctx, s)) return -EPERM;
+        if (!name || !*name || strlen(name) >= ZVP_LUT_NAME_BYTES) return -EINVAL;
+        char tmp[ZVP_LUT_NAME_BYTES] = {0};
+        memcpy(tmp, name, strlen(name));
+        if (validate_utf8_cstr((const uint8_t *)tmp, sizeof(tmp), NULL, 0)) return -EINVAL;
+        memcpy(ctx->look_names[s], tmp, sizeof(tmp));
+    } else if (action == PHOTO_UP || action == PHOTO_DOWN || action == PHOTO_TOP) {
+        unsigned i = 0;
+        while (i < PHOTO_COUNT && ctx->photo_order[i] != s) ++i;
+        if (i == PHOTO_COUNT) return -EINVAL;
+        if (action == PHOTO_TOP) {
+            memmove(ctx->photo_order+1, ctx->photo_order, i);
+            ctx->photo_order[0] = (uint8_t)s;
+        } else {
+            if ((action == PHOTO_UP && !i) || (action == PHOTO_DOWN && i+1 == PHOTO_COUNT)) return -ERANGE;
+            unsigned j = action == PHOTO_UP ? i-1 : i+1;
+            ctx->photo_order[i] = ctx->photo_order[j];
+            ctx->photo_order[j] = (uint8_t)s;
         }
-        char *dst = idx->names[s-1];
-        memset(dst, 0, ZVP_LUT_NAME_BYTES);
-        memcpy(dst, name, strlen(name));
-        rc = validate_utf8_cstr((const uint8_t *)dst, ZVP_LUT_NAME_BYTES, NULL, 0);
-        if (rc) goto done;
-    } else if (action == PHOTO_UP || action == PHOTO_DOWN) {
-        int i = 0;
-        while (i < (int)ZVP_LUT_VISIBLE_LOOKS && idx->order[i] != s) ++i;
-        int j = i + (action == PHOTO_UP ? -1 : 1);
-        if (j < 0 || j >= (int)ctx->num_slots-1) {
-            rc = -ERANGE;
-            goto done;
-        }
-        idx->order[i] = idx->order[j];
-        idx->order[j] = (uint8_t)s;
-    } else {
-        rc = -EINVAL;
-        goto done;
-    }
-    idx->crc = zvp_lut_crc32(idx, offsetof(photo_index_t, crc));
-    rc = ctx->ops.atomic_write_file(ZVP_LUT_DIR_PATH, PHOTO_LIBRARY, idx, sizeof(*idx));
-    if (!rc) photo_show_index(ctx, idx);
-done:
-    free(idx);
+    } else return -EINVAL;
+    int rc = photo_save(ctx);
+    if (rc) (void)photo_unpack(ctx, &before);
     return rc;
 }
 
@@ -2145,6 +2239,12 @@ static int load_photo_bundle(zvp_lut_ctx_t *ctx)
         ctx->sharpness[s] = photo_presets[s-1].sharpness;
         ctx->grain[s] = photo_presets[s-1].grain;
     }
+    ctx->photo_locks = 0;
+    zvp_photo_file_t file;
+    size_t got = 0;
+    rc = ctx->ops.read_file ? ctx->ops.read_file(PHOTO_STORE, &file, sizeof(file), &got) : -ENOENT;
+    if (!rc) return got == sizeof(file) ? photo_unpack(ctx, &file) : -EINVAL;
+    if (rc != -ENOENT) return rc;
     load_cfg_from_disk(ctx);
     return photo_load_index(ctx);
 }
@@ -2626,6 +2726,7 @@ int zvp_lut_reset_current_adjust(zvp_lut_ctx_t *ctx, bool persist_cfg)
         return -EINVAL;
     }
     uint32_t sel = ctx->active_sel;
+    if (zvp_photo_locked(ctx, sel)) return -EPERM;
     ctx->adjust[sel] = ctx->default_adjust[sel];
     zvp_lut_ext_adjust_zero(&ctx->ext_adjust[sel]);
     ctx->sharpness[sel] = (sel == 0u) ? ZVP_LUT_SHARPNESS_NATIVE : (int8_t)zvp_photo_default(ctx, sel, ZVP_LUT_PARAM_SHARPNESS);
@@ -2673,6 +2774,7 @@ int zvp_lut_begin_fine_tune(zvp_lut_ctx_t *ctx, uint32_t sel)
     if (sel == 0u || sel >= ctx->num_slots) {
         return -EINVAL;
     }
+    if (zvp_photo_locked(ctx, sel)) return -EPERM;
     if (ctx->active_sel != sel || !ctx->hook_installed) {
         int src = zvp_lut_select_slot(ctx, sel, false, true);
         if (src != 0) {
@@ -2848,6 +2950,7 @@ int zvp_lut_set_param_value(zvp_lut_ctx_t *ctx, zvp_lut_param_t param, int targe
         return -EINVAL;
     }
 
+    if (zvp_photo_locked(ctx, sel)) return -EPERM;
     int lo = 0, hi = 0, zero = 0;
     bool bipolar = false;
     lut_param_meta(param, &lo, &hi, &zero, &bipolar);
@@ -2941,6 +3044,7 @@ int zvp_lut_reset_fine_tune_draft(zvp_lut_ctx_t *ctx)
     if (sel == 0u || sel >= ctx->num_slots) {
         return -EINVAL;
     }
+    if (zvp_photo_locked(ctx, sel)) return -EPERM;
     ctx->adjust[sel] = ctx->default_adjust[sel];
     zvp_lut_ext_adjust_zero(&ctx->ext_adjust[sel]);
     ctx->sharpness[sel] = (int8_t)zvp_photo_default(ctx, sel, ZVP_LUT_PARAM_SHARPNESS);

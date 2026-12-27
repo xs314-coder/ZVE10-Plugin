@@ -238,6 +238,7 @@ typedef struct zvp_lut_ctx {
     bool     bundle_ready;
     bool     photo_mode;
     uint8_t  photo_order[ZVP_LUT_VISIBLE_LOOKS];
+    uint8_t  photo_locks;
     bool     bundle_from_embedded;
     uint8_t  active_embed_kind; /* 0=外置, 1=内置V2默认, 2=内置富士12, 3=内置阿莱10, 4=内置V1经典 */
     bool     hook_installed;
@@ -321,7 +322,22 @@ uint32_t zvp_lut_eval_dyn_coef8(const zvp_lut_slot_packet_t *pkt,
                                 int16_t out_coef[8]);
 
 /* 上层生命周期与控制接口 */
-enum { PHOTO_RENAME, PHOTO_UP, PHOTO_DOWN, PHOTO_DELETE };
+enum { PHOTO_RENAME, PHOTO_UP, PHOTO_DOWN, PHOTO_DELETE, PHOTO_TOP, PHOTO_LOCK };
+typedef struct {
+    uint32_t magic, digest;
+    uint8_t order[8], locks, favorites, selected, reserved;
+    struct {
+        char name[ZVP_LUT_NAME_BYTES];
+        zvp_lut_adjust_t adjust;
+        zvp_lut_ext_adjust_t ext;
+        int8_t sharp;
+        uint8_t grain, soft;
+    } slots[8];
+    uint32_t crc;
+} zvp_photo_file_t;
+bool zvp_photo_locked(const zvp_lut_ctx_t *ctx, unsigned s);
+int zvp_photo_pack(const zvp_lut_ctx_t *ctx, zvp_photo_file_t *out);
+int zvp_photo_restore(zvp_lut_ctx_t *ctx, const zvp_photo_file_t *file);
 int zvp_photo_manage(zvp_lut_ctx_t *ctx, int action, const char *name, unsigned mr);
 int zvp_photo_toggle(zvp_lut_ctx_t *ctx);
 const char *zvp_photo_hint(const zvp_lut_ctx_t *ctx, uint32_t s);
