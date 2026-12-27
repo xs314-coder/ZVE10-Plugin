@@ -1538,6 +1538,13 @@ static void init_default_lut_ops(zvp_lut_platform_ops_t *ops)
 
 static int8_t test_sext7(uint32_t b);
 
+static int fail_photo_preview(int8_t sharp, int8_t *native, zvp_lut_preview_info_t *info)
+{
+    (void)sharp; (void)native; (void)info;
+    ++g_mock_lut_refresh_calls;
+    return -EIO;
+}
+
 static void test_photo_compare(void)
 {
     reset_mock_lut_hw_and_disk();
@@ -1557,6 +1564,32 @@ static void test_photo_compare(void)
     assert(!zvp_lut_restore_active_slot(&ctx));
     assert(zvp_lut_apply_temp_slot(&ctx, (int)ctx.num_slots) == -EINVAL);
     assert(ctx.active_sel == 21u && !ctx.cfg_dirty && !g_mock_lut_cfg_disk_len);
+    assert(!zvp_lut_begin_compare(&ctx, 3));
+    ctx.ops.refresh_preview = fail_photo_preview;
+    assert(zvp_lut_finish_compare(&ctx, 1000, true) == -EIO);
+    assert(ctx.comparing && ctx.active_sel == 21 && !ctx.cfg_dirty);
+    int attempts = g_mock_lut_refresh_calls;
+    assert(zvp_lut_finish_compare(&ctx, 1001, false) == -EAGAIN);
+    assert(g_mock_lut_refresh_calls == attempts);
+    assert(zvp_lut_finish_compare(&ctx, 1500, false) == -EIO);
+    assert(zvp_lut_finish_compare(&ctx, 2000, false) == -EIO);
+    assert(zvp_lut_finish_compare(&ctx, 3000, false) == -EAGAIN);
+    assert(g_mock_lut_refresh_calls == attempts + 2);
+    ctx.ops.refresh_preview = mock_lut_refresh_preview;
+    assert(!zvp_lut_finish_compare(&ctx, 3001, true));
+    assert(!ctx.comparing && !ctx.cfg_dirty && !g_mock_lut_cfg_disk_len);
+    assert(!zvp_lut_begin_compare(&ctx, 0));
+    ctx.ops.refresh_preview = fail_photo_preview;
+    assert(zvp_lut_finish_compare(&ctx, 4000, false) == -EIO);
+    ctx.ops.refresh_preview = mock_lut_refresh_preview;
+    assert(!zvp_lut_finish_compare(&ctx, 4500, false));
+    assert(!ctx.comparing && ctx.active_sel == 21 && !g_mock_lut_cfg_disk_len);
+    ctx.ops.atomic_write_file = NULL;
+    assert(zvp_lut_select_slot(&ctx, 3, true, true) == -ENOSYS);
+    assert(ctx.active_sel == 3 && ctx.cfg_dirty && ctx.last_cfg_rc == -ENOSYS);
+    ctx.ops.atomic_write_file = mock_lut_atomic_write;
+    assert(!zvp_lut_flush_pending_cfg(&ctx) && !ctx.cfg_dirty && !ctx.last_cfg_rc);
+    puts("Compare: bounded retries, manual recovery and failed selection save passed");
 }
 
 static void test_lut_core_and_bundle(void)

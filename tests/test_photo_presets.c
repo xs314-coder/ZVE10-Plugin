@@ -45,6 +45,72 @@ static int write_mock(const char *dir, const char *path, const void *buf, size_t
     return 0;
 }
 
+static zvp_photo_file_t card[2];
+static bool present[2];
+static int fail_slot = -1, corrupt_slot = -1, writes;
+
+static int card_slot(const char *path)
+{
+    if (!strcmp(path, "A:/ZVP/PRESET8.BIN")) return 0;
+    assert(!strcmp(path, "A:/ZVP/PRESET8.BAK"));
+    return 1;
+}
+
+static int card_read(const char *path, void *buf, size_t cap, size_t *n)
+{
+    int i = card_slot(path);
+    if (!present[i]) return -ENOENT;
+    assert(cap >= sizeof(card[i]));
+    *n = sizeof(card[i]);
+    memcpy(buf, &card[i], *n);
+    return 0;
+}
+
+static int card_write(const char *dir, const char *path, const void *buf, size_t len)
+{
+    assert(!strcmp(dir, "A:/ZVP") && len == sizeof(card[0]));
+    int i = card_slot(path);
+    ++writes;
+    present[i] = i != fail_slot;
+    if (!present[i]) return -EIO;
+    memcpy(&card[i], buf, len);
+    if (i == corrupt_slot) card[i].crc ^= 1;
+    return 0;
+}
+
+static void test_backup(void)
+{
+    zvp_photo_file_t saved, out;
+    zvp_photo_io_t io = {card_read, card_write};
+    assert(zvp_photo_read_backup(&lut, &io, &out, false) != 0);
+    assert(!zvp_photo_backup(&lut, &io));
+    saved = card[0];
+    assert(!zvp_photo_backup(&lut, &io) && writes == 1);
+    lut.adjust[1].strength10 = 4;
+    fail_slot = 1;
+    assert(zvp_photo_backup(&lut, &io) && !memcmp(&saved, &card[0], sizeof(saved)));
+    fail_slot = -1;
+    corrupt_slot = 1;
+    assert(zvp_photo_backup(&lut, &io) && !memcmp(&saved, &card[0], sizeof(saved)));
+    corrupt_slot = -1;
+    fail_slot = 0;
+    assert(zvp_photo_backup(&lut, &io) && !present[0]);
+    assert(!zvp_photo_read_backup(&lut, &io, &out, true) && !memcmp(&saved, &out, sizeof(saved)));
+    fail_slot = -1;
+    corrupt_slot = 0;
+    assert(zvp_photo_backup(&lut, &io) && !memcmp(&saved, &card[1], sizeof(saved)));
+    assert(zvp_photo_read_backup(&lut, &io, &out, false) != 0);
+    corrupt_slot = -1;
+    assert(!zvp_photo_backup(&lut, &io));
+    assert(!zvp_photo_read_backup(&lut, &io, &out, false) && out.slots[0].adjust.strength10 == 4);
+    assert(!memcmp(&saved, &card[1], sizeof(saved)));
+    card[0].crc ^= 1;
+    card[1].crc ^= 1;
+    int count = writes;
+    assert(zvp_photo_backup(&lut, &io) && writes == count);
+    puts("SD: write interruptions, corrupt readback, previous copy and double corruption passed");
+}
+
 int main(void)
 {
     FILE *fp = fopen("assets/lut/zvp_default.zplook", "rb");
@@ -155,6 +221,12 @@ int main(void)
     backup.order[0] = backup.order[1];
     backup.crc = zvp_lut_crc32(&backup, offsetof(zvp_photo_file_t, crc));
     assert(photo_unpack(&lut, &backup) != 0 && lut.photo_order[0] == 3);
+    fail_write = true;
+    assert(zvp_lut_select_slot(&lut, 0, true, false) == -EIO);
+    assert(lut.last_cfg_rc == -EIO && lut.cfg_dirty);
+    fail_write = false;
+    assert(!zvp_lut_flush_pending_cfg(&lut) && !lut.cfg_dirty && !lut.last_cfg_rc);
+    test_backup();
     puts("Eight presets: pin, lock, backup round-trip, invalid order and write failure passed");
     puts("Photo P01-P08: defaults, hints, invalid CRC, isolated edits and favorites passed");
     return 0;
