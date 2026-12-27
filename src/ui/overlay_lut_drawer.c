@@ -44,6 +44,9 @@ typedef struct zvp_lut_drawer_ctx {
     lv_obj_t *photo_button;
     lv_obj_t *photo_label;
     lv_obj_t *photo_hint;
+    uint32_t hint_slot;
+    uint64_t hint_until;
+    bool hint_pinned;
     lv_obj_t *btn_fav_float;
     lv_obj_t *lbl_fav_ico;
     lv_obj_t *lbl_fav_txt;
@@ -458,6 +461,7 @@ void zvp_ui_lut_trigger_preview_slot(zvp_runtime_t *rt, uint32_t sel, bool flush
     rc = zvp_lut_select_slot(&rt->lut, sel, flush_now, true);
 #endif
     if (rc == 0 && sel > 0u) {
+        s_drw.hint_slot = 0u;
         rt->lut_last_nonzero_sel = sel;
     }
     rt->lut_cfg_dirty_ms = (rc == 0 && !flush_now) ? zvp_monotonic_ms() : 0u;
@@ -514,6 +518,15 @@ static void step_fine_param(zvp_runtime_t *rt, int delta, const char *src)
     zvp_ui_overlay_lut_drawer_refresh(&rt->ui, rt);
 }
 
+static void on_hint_clicked(lv_event_t *e)
+{
+    (void)e;
+    s_drw.hint_pinned = !s_drw.hint_pinned;
+    s_drw.hint_until = zvp_monotonic_ms() + 3000u;
+    zvp_ui_set_text_color_if_changed(s_drw.photo_hint,
+        s_drw.hint_pinned ? ZVP_COLOR_FOCUS_AMBER : ZVP_COLOR_WHITE);
+}
+
 static void on_photo_clicked(lv_event_t *e)
 {
     (void)e;
@@ -522,7 +535,8 @@ static void on_photo_clicked(lv_event_t *e)
     int rc = zvp_photo_toggle(&rt->lut);
     if (rc) {
         zvp_logf("[lut] photo switch rc=%d", rc);
-        zvp_ui_set_label_if_changed(s_drw.photo_hint, "Preset switch failed");
+        s_drw.hint_until = zvp_monotonic_ms() + 3000u;
+        zvp_ui_set_label_if_changed(s_drw.photo_hint, ZVP_TR("预设切换失败","Error","Error","Error","Error","Error","Error"));
         set_obj_hidden(s_drw.photo_hint, false);
         return;
     }
@@ -924,6 +938,8 @@ void zvp_ui_overlay_lut_drawer_build(zvp_ui_t *ui, lv_obj_t *scr)
     s_drw.photo_label = zvp_ui_make_label(s_drw.photo_button, "", &zvp_font_zh20, ZVP_COLOR_WHITE);
     lv_obj_center(s_drw.photo_label);
     s_drw.photo_hint = zvp_ui_make_label(s_drw.backdrop, "", &zvp_font_zh18, ZVP_COLOR_WHITE);
+    lv_obj_add_flag(s_drw.photo_hint, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(s_drw.photo_hint, on_hint_clicked, LV_EVENT_CLICKED, NULL);
     lv_obj_set_pos(s_drw.photo_hint, 120, 8);
     lv_obj_set_style_bg_color(s_drw.photo_hint, ZVP_COLOR_BG_BLACK, 0);
     lv_obj_set_style_bg_opa(s_drw.photo_hint, 160, 0);
@@ -1277,8 +1293,17 @@ void zvp_ui_overlay_lut_drawer_refresh(zvp_ui_t *ui, zvp_runtime_t *rt)
     const char *hint = zvp_photo_hint(&rt->lut, cur_sel);
     zvp_ui_set_label_if_changed(s_drw.photo_label, rt->lut.photo_mode ? photo_back : photo_entry);
     set_obj_hidden(s_drw.photo_button, s_drw.ruler_open || s_drw.peeking || s_drw.sd_mode);
-    set_obj_hidden(s_drw.photo_hint, !hint || s_drw.peeking || s_drw.top_expanded || s_drw.sd_mode);
-    if (hint) zvp_ui_set_label_if_changed(s_drw.photo_hint, hint);
+    uint32_t hint_slot = hint ? cur_sel : 0u;
+    if (hint_slot != s_drw.hint_slot) {
+        s_drw.hint_slot = hint_slot;
+        s_drw.hint_until = hint ? zvp_monotonic_ms() + 3000u : 0u;
+    }
+    set_obj_hidden(s_drw.photo_hint, !hint || (!s_drw.hint_pinned && !s_drw.hint_until) || s_drw.peeking || s_drw.top_expanded || s_drw.sd_mode);
+    if (hint) {
+        char tip[160];
+        snprintf(tip, sizeof(tip), "%s  %s", ZVP_TR("建议","Guide","Guide","Guide","Guide","Guide","Guide"), hint);
+        zvp_ui_set_label_if_changed(s_drw.photo_hint, tip);
+    }
 
     /* 1. 顶栏更新 (收起 108x56 单键 btn_top_cat / 展开 640x56 九键，仅变更时刷新布局) */
     int8_t exp_flag = s_drw.top_expanded ? 1 : 0;
@@ -1511,6 +1536,10 @@ void zvp_ui_overlay_lut_drawer_sync(zvp_ui_t *ui, zvp_runtime_t *rt, bool open)
         s_drw.drag_active = false;
         s_drw.drag_preview_pending = false;
         zvp_input_set_lut_ruler_active(&rt->input, false);
+        s_drw.hint_slot = 0u;
+        s_drw.hint_until = 0u;
+        s_drw.hint_pinned = false;
+        zvp_ui_set_text_color_if_changed(s_drw.photo_hint, ZVP_COLOR_WHITE);
         set_obj_hidden(s_drw.backdrop, true);
         set_obj_hidden(s_drw.top_bar, true);
         set_obj_hidden(s_drw.left_panel, true);
@@ -1780,10 +1809,12 @@ bool zvp_ui_overlay_lut_drawer_on_key(zvp_ui_t *ui, zvp_runtime_t *rt, uint32_t 
 
 void zvp_ui_overlay_lut_drawer_tick(zvp_runtime_t *rt, uint64_t now_ms)
 {
-    if (!rt || !rt->input.lut_drawer_open || !s_drw.drag_preview_pending) {
-        return;
+    if (!rt || !rt->input.lut_drawer_open) return;
+    if (!s_drw.hint_pinned && s_drw.hint_until && now_ms >= s_drw.hint_until) {
+        s_drw.hint_until = 0u;
+        set_obj_hidden(s_drw.photo_hint, true);
     }
-    (void)flush_drag_pending_preview(rt, now_ms, false);
+    if (s_drw.drag_preview_pending) (void)flush_drag_pending_preview(rt, now_ms, false);
 }
 
 void zvp_ui_overlay_lut_drawer_reset_state(void)

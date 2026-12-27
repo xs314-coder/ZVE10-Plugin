@@ -71,6 +71,7 @@ jobs:
           else
             echo "Runtime patch exclusion applies only to CUSTOM." > runtime-patch-verify.log
           fi
+          grep -Fq 'Profile=CUSTOM Enabled=[LUT;LUT_LEGACY_V1;COLOR_CAL;NATIVE_TOUCH;ASPECT;PB_FOCUS;SAFETY_SHUTTER;DOUBLE_EXP;ZOOM_LEVER]' cmake-arm-config.log
           cmake --build build-arm --target zve10plugin -j"$(nproc)"
 
       - name: Verify ELF / ARMv7 soft-float / GLIBC <= 2.11.2 ABI

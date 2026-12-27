@@ -49,7 +49,20 @@ int main(void)
         {7,0,-1,1,0,0,0,0}, {8,1,-2,1,0,1,1,0},
         {9,1,-2,-1,0,0,1,0}, {7,-1,-2,1,1,0,-1,0}
     };
+    const char *source[] = {"fuji-cc","fuji-astia","fuji-nc","fuji-eterna",
+        "hasselblad-natural","ricoh-gr-pos","leica-m8","fuji-nn"};
+    const char *mr[] = {"MR ", "M1 ", "M2 ", "M3 ", "M4 ", "M4*", "M4*", "M2*"};
     for (unsigned s = 1; s <= 8; ++s) {
+        assert(strstr(zvp_photo_hint(&lut, s), mr[s-1]));
+        const size_t stride = ZVP_LUT_BUNDLE_ENTRY_V2;
+        const uint8_t *src = v2 + ZVP_LUT_BUNDLE_HEADER;
+        unsigned j = 0;
+        while (j < rd_le32(v2+12) && strcmp((const char *)src, source[s-1])) {
+            src += stride;
+            ++j;
+        }
+        assert(j < rd_le32(v2+12));
+        assert(!memcmp(src+112, lut.bundle_bytes+ZVP_LUT_BUNDLE_HEADER+(s-1)*stride+112, stride-116));
         const int *p = params[s-1];
         zvp_lut_adjust_t a = lut.adjust[s];
         assert(a.strength10 == p[0] && a.contrast == p[1] && a.highlights == p[2]);
@@ -68,6 +81,12 @@ int main(void)
     assert(lut.adjust[1].strength10 == 3 && !lut.favorite_count);
     assert(!load_photo_bundle(&lut) && lut.active_sel == 3 && lut.favorite[3]);
     assert(lut.adjust[3].strength10 == 5 && lut.adjust[2].strength10 == 7);
+    /* Return via the production path, with a stock selection (no hardware). */
+    v2[n-1] ^= 1;
+    assert(zvp_photo_toggle(&lut) != 0 && lut.photo_mode && lut.active_sel == 3);
+    v2[n-1] ^= 1;
+    assert(!zvp_photo_toggle(&lut) && !lut.photo_mode && lut.active_sel == 0);
+    assert(lut.adjust[1].strength10 == 3 && !lut.favorite_count && normal.crc32 == before);
     puts("Photo P01-P08: defaults, hints, invalid CRC, isolated edits and favorites passed");
     return 0;
 }
