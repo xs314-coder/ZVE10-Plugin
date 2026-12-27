@@ -1,6 +1,8 @@
 #include "zvp_lut.h"
 #include "zvp_i18n.h"
 
+#define PHOTO_CFG "/setting/zvp/photo8.cfg"
+
 #include <errno.h>
 #include <math.h>
 #include <stdio.h>
@@ -609,6 +611,7 @@ static int parse_bundle_into_ctx(zvp_lut_ctx_t *ctx, const uint8_t *bytes, size_
     if (bytes != ctx->bundle_bytes) {
         memcpy(ctx->bundle_bytes, bytes, size);
     }
+    ctx->photo_mode = false;
     ctx->bundle_digest = digest;
     ctx->bundle_size = (uint32_t)size;
     ctx->bundle_version = ver;
@@ -673,7 +676,7 @@ static bool read_cfg_from_disk(const zvp_lut_ctx_t *ctx, zvp_lut_cfg_disk_t *out
     }
     size_t got = 0u;
     bool ok = false;
-    if (ctx->ops.read_file(ZVP_LUT_CFG_PATH, buf, sizeof(*buf), &got) == 0) {
+    if (ctx->ops.read_file(ctx->photo_mode ? PHOTO_CFG : ZVP_LUT_CFG_PATH, buf, sizeof(*buf), &got) == 0) {
         if (got == sizeof(*buf) && cfg_valid(buf)) {
             *out_cfg = *buf;
             ok = true;
@@ -765,10 +768,10 @@ static void lut_refresh_favorite_flags(zvp_lut_ctx_t *ctx)
 
 static void load_cfg_from_disk(zvp_lut_ctx_t *ctx)
 {
+    if (!ctx || !ctx->bundle_ready) return;
     ctx->active_sel = 0u;
-    if (!ctx || !ctx->bundle_ready) {
-        return;
-    }
+    ctx->favorite_count = 0u;
+    memset(ctx->favorite_ids, 0, sizeof(ctx->favorite_ids));
 
     zvp_lut_cfg_disk_t *cfg = (zvp_lut_cfg_disk_t *)calloc(1u, sizeof(zvp_lut_cfg_disk_t));
     if (!cfg) {
@@ -861,7 +864,7 @@ static int save_cfg_to_disk(zvp_lut_ctx_t *ctx)
     cfg->fav_reserved[0] = (ctx->active_embed_kind == 4u) ? (uint8_t)ZVP_LUT_CFG_FLAG_LEGACY_V1 : 0u;
     cfg->crc32 = zvp_lut_crc32(cfg, sizeof(*cfg) - sizeof(cfg->crc32));
 
-    int rc = ctx->ops.atomic_write_file(ZVP_LUT_DIR_PATH, ZVP_LUT_CFG_PATH, cfg, sizeof(*cfg));
+    int rc = ctx->ops.atomic_write_file(ZVP_LUT_DIR_PATH, ctx->photo_mode ? PHOTO_CFG : ZVP_LUT_CFG_PATH, cfg, sizeof(*cfg));
     free(cfg);
     ctx->last_cfg_rc = rc;
     if (rc == 0) {
@@ -1952,6 +1955,135 @@ int zvp_lut_load_bundle_and_cfg(zvp_lut_ctx_t *ctx)
     return 0;
 }
 
+/* The source LUT payload is immutable. Only metadata and CRCs change. */
+static const struct {
+    const char *base, *name, *hint;
+    int8_t strength, contrast, highlights, shadows, fade, saturation, sharpness, grain;
+} photo_presets[] = {
+    {"fuji-cc", ZVP_TR("日常胶片","Daily","Daily","Daily","Daily","Daily","Daily"),
+     "P01  MR  A  F2.8  AUTO  ISO AUTO\nAWB   EV 0   Flash OFF", 7,0,-1,1,0,0,0,0},
+    {"fuji-astia", ZVP_TR("清透人像","Portrait","Portrait","Portrait","Portrait","Portrait","Portrait"),
+     "P02  M1  M  F2.8  1/125  ISO 400\n5000K   TTL -0.7", 7,-1,-2,1,0,0,-1,0},
+    {"fuji-nc", ZVP_TR("复古直闪","Flash","Flash","Flash","Flash","Flash","Flash"),
+     "P03  M2  M  F4  1/125  ISO 400\n5200K   TTL 0", 8,1,-2,0,1,0,0,1},
+    {"fuji-eterna", ZVP_TR("夜幕电影","Night","Night","Night","Night","Night","Night"),
+     "P04  M3  M  F2.8  1/100  ISO 800\n4500K   TTL -1.0", 7,0,-2,1,0,0,-1,0},
+    {"hasselblad-natural", ZVP_TR("自然原色","Natural","Natural","Natural","Natural","Natural","Natural"),
+     "P05  M4  A  F5.6  AUTO  ISO 100\nAWB   EV 0   Flash OFF", 7,0,-1,1,0,0,0,0},
+    {"ricoh-gr-pos", ZVP_TR("通透正片","Positive","Positive","Positive","Positive","Positive","Positive"),
+     "P06  M4*  A  F5.6  AUTO  ISO 100\n5200K   EV -0.3   Flash OFF", 8,1,-2,1,0,1,1,0},
+    {"leica-m8", ZVP_TR("德味山川","Hills","Hills","Hills","Hills","Hills","Hills"),
+     "P07  M4*  A  F8  AUTO  ISO 100\n5400K   EV -0.3   Flash OFF", 9,1,-2,-1,0,0,1,0},
+    {"fuji-nn", ZVP_TR("暖调落日","Sunset","Sunset","Sunset","Sunset","Sunset","Sunset"),
+     ZVP_TR("P08  M2*  M  F4  1/125  ISO 100\n5600K   人像 TTL -0.7   风景关灯","P08 M2*","P08 M2*","P08 M2*","P08 M2*","P08 M2*","P08 M2*"), 7,-1,-2,1,1,0,-1,0},
+};
+
+#define PHOTO_COUNT (sizeof(photo_presets) / sizeof(photo_presets[0]))
+
+const char *zvp_photo_hint(const zvp_lut_ctx_t *ctx, uint32_t s)
+{
+    return ctx && ctx->photo_mode && s && s <= PHOTO_COUNT && s < ctx->num_slots
+        ? photo_presets[s-1].hint : NULL;
+}
+
+int zvp_photo_default(const zvp_lut_ctx_t *ctx, uint32_t s, zvp_lut_param_t p)
+{
+    if (!zvp_photo_hint(ctx, s)) return 0;
+    if (p == ZVP_LUT_PARAM_SHARPNESS) return photo_presets[s-1].sharpness;
+    if (p == ZVP_LUT_PARAM_GRAIN) return photo_presets[s-1].grain;
+    return 0;
+}
+
+static void photo_crc(uint8_t *data, size_t size)
+{
+    uint32_t crc = zvp_lut_crc32(data, size - 4u);
+    for (unsigned j = 0; j < 4; ++j) data[size - 4u + j] = (uint8_t)(crc >> (8u*j));
+}
+
+static int load_photo_bundle(zvp_lut_ctx_t *ctx)
+{
+    const uint8_t *src = ctx->ops.default_bundle_data;
+    uint32_t count = 0;
+    if (zvp_lut_validate_bundle(src, ctx->ops.default_bundle_len, &count, NULL) ||
+        rd_le32(src + 16) != ZVP_LUT_BUNDLE_ENTRY_V2) return -EINVAL;
+    const size_t stride = ZVP_LUT_BUNDLE_ENTRY_V2;
+    size_t size = ZVP_LUT_BUNDLE_HEADER + PHOTO_COUNT * stride + 4u;
+    uint8_t *data = malloc(size);
+    if (!data) return -ENOMEM;
+    memcpy(data, src, ZVP_LUT_BUNDLE_HEADER);
+    data[12] = (uint8_t)PHOTO_COUNT; /* source count is bounded by 72 */
+    for (unsigned i = 0; i < PHOTO_COUNT; ++i) {
+        const uint8_t *base = src + ZVP_LUT_BUNDLE_HEADER;
+        unsigned j = 0;
+        while (j < count && !id_equal((const char *)base, photo_presets[i].base)) {
+            ++j;
+            base += stride;
+        }
+        if (j == count) {
+            free(data);
+            return -ENOENT;
+        }
+        uint8_t *e = data + ZVP_LUT_BUNDLE_HEADER + i * stride;
+        memcpy(e, base, stride);
+        memset(e, 0, 104);
+        snprintf((char *)e, 32, "photo-%02u", i+1);
+        snprintf((char *)e+32, 64, "%s", photo_presets[i].name);
+        snprintf((char *)e+96, 8, "P%02u", i+1);
+        e[104] = (uint8_t)photo_presets[i].contrast;
+        e[105] = (uint8_t)photo_presets[i].saturation;
+        e[106] = (uint8_t)photo_presets[i].highlights;
+        e[107] = (uint8_t)photo_presets[i].shadows;
+        e[108] = (uint8_t)photo_presets[i].fade;
+        e[109] = (uint8_t)photo_presets[i].strength;
+        photo_crc(e, stride);
+    }
+    photo_crc(data, size);
+    int rc = parse_bundle_into_ctx(ctx, data, size);
+    free(data);
+    if (rc) return rc;
+    ctx->photo_mode = true;
+    ctx->bundle_from_embedded = true;
+    ctx->active_embed_kind = 5u;
+    for (unsigned s = 1; s <= PHOTO_COUNT; ++s) {
+        ctx->sharpness[s] = photo_presets[s-1].sharpness;
+        ctx->grain[s] = photo_presets[s-1].grain;
+    }
+    load_cfg_from_disk(ctx);
+    return 0;
+}
+
+/* Stage on the heap so a missing source or failed selection leaves the
+ * current list intact. Never persist the synthetic bundle as an SD import. */
+int zvp_photo_toggle(zvp_lut_ctx_t *ctx)
+{
+    if (!ctx || !ctx->initialized || ctx->fine_editing) return -EINVAL;
+    int rc = zvp_lut_flush_pending_cfg(ctx);
+    if (rc) return rc;
+    zvp_lut_ctx_t *next = malloc(sizeof(*next));
+    if (!next) return -ENOMEM;
+    *next = *ctx;
+    if (ctx->photo_mode) {
+        size_t n = 0;
+        rc = next->ops.read_file ? next->ops.read_file(ZVP_LUT_BUNDLE_PATH,
+            next->bundle_bytes, sizeof(next->bundle_bytes), &n) : -ENOSYS;
+        if (!rc) rc = parse_bundle_into_ctx(next, next->bundle_bytes, n);
+        if (!rc) {
+            next->bundle_from_embedded = false;
+            load_cfg_from_disk(next);
+        }
+    } else {
+        rc = load_photo_bundle(next);
+        if (!rc && !next->active_sel) next->active_sel = 1u;
+    }
+    if (!rc) rc = zvp_lut_select_slot(next, next->active_sel, false, true);
+    if (!rc) {
+        next->cfg_dirty = false;
+        *ctx = *next;
+    }
+    free(next);
+    return rc;
+}
+
 static int restore_stock_vtable_slots(const zvp_lut_ctx_t *ctx)
 {
     int rc = 0;
@@ -2399,8 +2531,8 @@ int zvp_lut_reset_current_adjust(zvp_lut_ctx_t *ctx, bool persist_cfg)
     uint32_t sel = ctx->active_sel;
     ctx->adjust[sel] = ctx->default_adjust[sel];
     zvp_lut_ext_adjust_zero(&ctx->ext_adjust[sel]);
-    ctx->sharpness[sel] = (sel == 0u) ? ZVP_LUT_SHARPNESS_NATIVE : 0;
-    ctx->grain[sel] = 0u;
+    ctx->sharpness[sel] = (sel == 0u) ? ZVP_LUT_SHARPNESS_NATIVE : (int8_t)zvp_photo_default(ctx, sel, ZVP_LUT_PARAM_SHARPNESS);
+    ctx->grain[sel] = (uint8_t)zvp_photo_default(ctx, sel, ZVP_LUT_PARAM_GRAIN);
     ctx->soft[sel] = 0u;
     if (sel == 0u && !ctx->hook_installed) {
         (void)sync_hw_effects(ctx, 0u, 0u, false);
@@ -2425,8 +2557,8 @@ bool zvp_lut_slot_is_modified(const zvp_lut_ctx_t *ctx, uint32_t sel)
     if (ex->wb_ba != 0 || ex->wb_gm != 0 || ex->split_sh != 0 || ex->split_hi != 0) {
         return true;
     }
-    return ctx->sharpness[sel] != 0 ||
-           ctx->grain[sel] != 0u ||
+    return ctx->sharpness[sel] != zvp_photo_default(ctx, sel, ZVP_LUT_PARAM_SHARPNESS) ||
+           ctx->grain[sel] != zvp_photo_default(ctx, sel, ZVP_LUT_PARAM_GRAIN) ||
            ctx->soft[sel] != 0u;
 }
 
@@ -2714,8 +2846,8 @@ int zvp_lut_reset_fine_tune_draft(zvp_lut_ctx_t *ctx)
     }
     ctx->adjust[sel] = ctx->default_adjust[sel];
     zvp_lut_ext_adjust_zero(&ctx->ext_adjust[sel]);
-    ctx->sharpness[sel] = 0;
-    ctx->grain[sel] = 0u;
+    ctx->sharpness[sel] = (int8_t)zvp_photo_default(ctx, sel, ZVP_LUT_PARAM_SHARPNESS);
+    ctx->grain[sel] = (uint8_t)zvp_photo_default(ctx, sel, ZVP_LUT_PARAM_GRAIN);
     ctx->soft[sel] = 0u;
     return zvp_lut_select_slot(ctx, sel, false, true);
 }

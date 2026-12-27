@@ -41,6 +41,9 @@ typedef struct zvp_lut_drawer_ctx {
     lv_obj_t *ind_off;
 
     /* 微调收起态右下极轻无框 [★ 收藏] 浮键 (540, 338, 100, 40) */
+    lv_obj_t *photo_button;
+    lv_obj_t *photo_label;
+    lv_obj_t *photo_hint;
     lv_obj_t *btn_fav_float;
     lv_obj_t *lbl_fav_ico;
     lv_obj_t *lbl_fav_txt;
@@ -186,10 +189,7 @@ static int find_row_for_slot(uint32_t slot)
 static uint32_t sd_visible_rows(void)
 {
     if (!s_drw.sd_mode) return 0u;
-    if (!s_drw.sd_has_card_files) {
-        return (s_drw.sd_count > 0u) ? (uint32_t)(s_drw.sd_count + 1u) : 1u;
-    }
-    return s_drw.sd_count;
+    return s_drw.sd_count + (s_drw.sd_has_card_files ? 1u : 2u);
 }
 
 static int param_default_bound_val(const zvp_lut_ctx_t *lut, uint32_t sel, zvp_lut_param_t p)
@@ -203,8 +203,8 @@ static int param_default_bound_val(const zvp_lut_ctx_t *lut, uint32_t sel, zvp_l
         case ZVP_LUT_PARAM_SHADOWS:    return (int)d->shadows;
         case ZVP_LUT_PARAM_FADE:       return (int)d->fade;
         case ZVP_LUT_PARAM_SATURATION: return (int)d->saturation;
-        case ZVP_LUT_PARAM_SHARPNESS:  return 0;
-        case ZVP_LUT_PARAM_GRAIN:      return 0;
+        case ZVP_LUT_PARAM_SHARPNESS:
+        case ZVP_LUT_PARAM_GRAIN:      return zvp_photo_default(lut, sel, p);
         case ZVP_LUT_PARAM_SOFT:       return 0;
         default:                       return 0;
     }
@@ -514,6 +514,24 @@ static void step_fine_param(zvp_runtime_t *rt, int delta, const char *src)
     zvp_ui_overlay_lut_drawer_refresh(&rt->ui, rt);
 }
 
+static void on_photo_clicked(lv_event_t *e)
+{
+    (void)e;
+    zvp_runtime_t *rt = zvp_runtime_get();
+    if (!rt || s_drw.ruler_open || s_drw.peeking) return;
+    int rc = zvp_photo_toggle(&rt->lut);
+    if (rc) {
+        zvp_logf("[lut] photo switch rc=%d", rc);
+        zvp_ui_set_label_if_changed(s_drw.photo_hint, "Preset switch failed");
+        set_obj_hidden(s_drw.photo_hint, false);
+        return;
+    }
+    rt->lut_last_nonzero_sel = rt->lut.active_sel ? rt->lut.active_sel : 1u;
+    s_drw.cat = rt->lut.photo_mode ? ZVP_LUT_CAT_OTHER : ZVP_LUT_CAT_SONY;
+    zvp_ui_overlay_lut_drawer_on_open(&rt->ui, rt);
+    zvp_ui_sync_overlay(&rt->ui);
+}
+
 static void enter_sd_mode(zvp_runtime_t *rt, const char *src)
 {
     if (!rt) return;
@@ -540,6 +558,11 @@ static void enter_sd_mode(zvp_runtime_t *rt, const char *src)
 static void activate_sd_row(zvp_runtime_t *rt, uint32_t row_idx, const char *src)
 {
     if (!rt) return;
+    if (row_idx == 0u) {
+        on_photo_clicked(NULL);
+        return;
+    }
+    --row_idx;
     if (!s_drw.sd_has_card_files && row_idx == 0u) {
         enter_sd_mode(rt, "rescan");
         return;
@@ -596,6 +619,10 @@ static void on_top_cat_clicked(lv_event_t *e)
     (void)e;
     zvp_runtime_t *rt = zvp_runtime_get();
     if (!rt) return;
+    if (rt->lut.photo_mode) {
+        on_photo_clicked(NULL);
+        return;
+    }
     lv_obj_t *f = NULL;
     if (s_drw.sd_mode) {
         f = s_drw.btn_top_sd;
@@ -738,6 +765,8 @@ static void apply_peeking_visibility(bool peeking)
     set_obj_hidden(s_drw.left_panel, peeking);
     set_obj_hidden(s_drw.fine_dock, peeking);
     if (peeking) {
+        set_obj_hidden(s_drw.photo_button, true);
+        set_obj_hidden(s_drw.photo_hint, true);
         set_obj_hidden(s_drw.btn_fav_float, true);
     }
 }
@@ -884,6 +913,22 @@ void zvp_ui_overlay_lut_drawer_build(zvp_ui_t *ui, lv_obj_t *scr)
     lv_obj_add_flag(s_drw.backdrop, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_clear_flag(s_drw.backdrop, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_add_event_cb(s_drw.backdrop, on_backdrop_clicked, LV_EVENT_CLICKED, NULL);
+
+    s_drw.photo_button = lv_button_create(s_drw.backdrop);
+    zvp_ui_style_frameless_item(s_drw.photo_button);
+    lv_obj_set_pos(s_drw.photo_button, 114, 338);
+    lv_obj_set_size(s_drw.photo_button, 114, 40);
+    lv_obj_set_style_bg_color(s_drw.photo_button, ZVP_COLOR_BG_BLACK, 0);
+    lv_obj_set_style_bg_opa(s_drw.photo_button, 135, 0);
+    lv_obj_add_event_cb(s_drw.photo_button, on_photo_clicked, LV_EVENT_CLICKED, NULL);
+    s_drw.photo_label = zvp_ui_make_label(s_drw.photo_button, "", &zvp_font_zh20, ZVP_COLOR_WHITE);
+    lv_obj_center(s_drw.photo_label);
+    s_drw.photo_hint = zvp_ui_make_label(s_drw.backdrop, "", &zvp_font_zh18, ZVP_COLOR_WHITE);
+    lv_obj_set_pos(s_drw.photo_hint, 120, 8);
+    lv_obj_set_style_bg_color(s_drw.photo_hint, ZVP_COLOR_BG_BLACK, 0);
+    lv_obj_set_style_bg_opa(s_drw.photo_hint, 160, 0);
+    lv_obj_set_style_pad_all(s_drw.photo_hint, 5, 0);
+    set_obj_hidden(s_drw.photo_hint, true);
 
     /* 1. 顶部无框分类栏 (收起 108x56 / 展开 640x56, B1 opa=68) */
     s_drw.top_bar = lv_obj_create(scr);
@@ -1227,6 +1272,14 @@ void zvp_ui_overlay_lut_drawer_refresh(zvp_ui_t *ui, zvp_runtime_t *rt)
                           : 1u;
     uint32_t cur_sel = (rt->lut.active_sel < nslots) ? rt->lut.active_sel : 0u;
 
+    const char *photo_entry = ZVP_TR("我的预设","Presets","Presets","Presets","Presets","Presets","Presets");
+    const char *photo_back = ZVP_TR("返回滤镜","Back","Back","Back","Back","Back","Back");
+    const char *hint = zvp_photo_hint(&rt->lut, cur_sel);
+    zvp_ui_set_label_if_changed(s_drw.photo_label, rt->lut.photo_mode ? photo_back : photo_entry);
+    set_obj_hidden(s_drw.photo_button, s_drw.ruler_open || s_drw.peeking || s_drw.sd_mode);
+    set_obj_hidden(s_drw.photo_hint, !hint || s_drw.peeking || s_drw.top_expanded || s_drw.sd_mode);
+    if (hint) zvp_ui_set_label_if_changed(s_drw.photo_hint, hint);
+
     /* 1. 顶栏更新 (收起 108x56 单键 btn_top_cat / 展开 640x56 九键，仅变更时刷新布局) */
     int8_t exp_flag = s_drw.top_expanded ? 1 : 0;
     if (s_drw.cache_top_expanded != exp_flag) {
@@ -1277,7 +1330,7 @@ void zvp_ui_overlay_lut_drawer_refresh(zvp_ui_t *ui, zvp_runtime_t *rt)
         const char *cat_txt = s_drw.sd_mode
                                   ? "SD >"
                                   : (fav_sel ? ZVP_TR("收藏 >", "Fav >", "Lưu >", "お気に入り >", "โปรด >", "Fav >", "收藏 >") : k_brand_arrows[b_idx]);
-        zvp_ui_set_label_if_changed(s_drw.lbl_top_cat, cat_txt);
+        zvp_ui_set_label_if_changed(s_drw.lbl_top_cat, rt->lut.photo_mode ? photo_back : cat_txt);
         set_item_selected(s_drw.btn_top_cat, s_drw.ind_top_cat, s_drw.lbl_top_cat,
                           cat_active, fav_sel ? ZVP_COLOR_FOCUS_AMBER : ZVP_COLOR_WHITE,
                           ZVP_COLOR_TEXT_SUB_B1);
@@ -1296,11 +1349,14 @@ void zvp_ui_overlay_lut_drawer_refresh(zvp_ui_t *ui, zvp_runtime_t *rt)
             set_obj_hidden(row, false);
             char row_buf[80], badge_buf[16];
             bool is_cur = false;
-            if (!s_drw.sd_has_card_files && r == 0u) {
+            if (r == 0u) {
+                snprintf(row_buf, sizeof(row_buf), "%s", photo_entry);
+                snprintf(badge_buf, sizeof(badge_buf), "8");
+            } else if (!s_drw.sd_has_card_files && r == 1u) {
                 snprintf(row_buf, sizeof(row_buf), "%s", ZVP_TR("无SD包", "No SD", "Thiếu thẻ", "SDなし", "ไม่มี SD", "No SD", "無SD包"));
                 snprintf(badge_buf, sizeof(badge_buf), "%s", ZVP_TR("重扫", "Scan", "Quét", "再スキャン", "สแกน", "Pindai", "重掃"));
             } else {
-                uint32_t idx = s_drw.sd_has_card_files ? r : (r - 1u);
+                uint32_t idx = s_drw.sd_has_card_files ? (r - 1u) : (r - 2u);
                 const zvp_lut_sd_item_t *it = &s_drw.sd_items[idx];
                 snprintf(row_buf, sizeof(row_buf), "%s", it->name);
                 if (!it->is_embedded) {
@@ -1348,7 +1404,7 @@ void zvp_ui_overlay_lut_drawer_refresh(zvp_ui_t *ui, zvp_runtime_t *rt)
                                           ? rt->lut.look_short_names[slot]
                                           : zvp_lut_short_display_name(rt->lut.look_ids[slot], rt->lut.look_names[slot]))
                                    : "LUT";
-            zvp_ui_set_label_if_changed(s_drw.row_names[r], name);
+            zvp_ui_set_label_if_changed(s_drw.row_names[r], rt->lut.photo_mode ? rt->lut.look_names[slot] : name);
 
             bool is_active = (slot > 0u && slot == cur_sel);
             bool is_fav = zvp_lut_is_favorite(&rt->lut, slot);
