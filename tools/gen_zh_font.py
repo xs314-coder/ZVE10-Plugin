@@ -767,6 +767,7 @@ def refresh_icons_in_file(out_path: str) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser()
+    parser.add_argument("--zh-font", metavar="TTF", help="Generate only Simplified Chinese fonts")
     parser.add_argument(
         "--vi-font", metavar="TTF",
         help="Generate only the Vietnamese fonts from Barlow Semi Condensed Regular",
@@ -805,13 +806,16 @@ def main() -> None:
         generate_trad_chinese(root, args.tw_font)
         return
 
-    fp_zh = pick_font_path(FONT_CANDIDATES_ZH, "中文 (msyh/simhei)")
+    fp_zh = args.zh_font or pick_font_path(FONT_CANDIDATES_ZH, "中文 (msyh/simhei)")
     zh_cps = collect_codepoints(root, lang="zh")
     for size in (24, 20, 18):
         p = os.path.join(root, "src", f"zvp_font_zh{size}.c")
         render_font_c(fp_zh, size, f"zvp_font_zh{size}", p, zh_cps)
         if size == 18:
             append_lut_icons_c(p)
+
+    if args.zh_font:
+        return
 
     en_cps = collect_codepoints(root, lang="en")
     for size in (24, 20, 18):

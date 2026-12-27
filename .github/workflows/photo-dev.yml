@@ -30,9 +30,8 @@ jobs:
       - uses: astral-sh/setup-uv@v6
       - name: Refresh Chinese glyphs and test personal looks
         run: |
-          ln -s /usr/share/fonts/truetype/wqy/wqy-microhei.ttc 'C:\Windows\Fonts\msyhbd.ttc'
-          uv run --with pillow python tools/gen_zh_font.py
-          gcc -std=c11 -Wall -Wextra -Werror -DZVP_HOST_TEST=1 -DZVP_FEAT_LUT=1 -Iinclude tests/test_photo_presets.c -lm -o /tmp/test-photo
+          uv run --with pillow python tools/gen_zh_font.py --zh-font /usr/share/fonts/truetype/wqy/wqy-microhei.ttc
+          gcc -std=gnu11 -ffunction-sections -Wl,--gc-sections -Wall -Wextra -Werror -DZVP_HOST_TEST=1 -DZVP_FEAT_LUT=1 -Iinclude tests/test_photo_presets.c -lm -o /tmp/test-photo
           /tmp/test-photo
       - id: flags
         run: |
