@@ -142,7 +142,14 @@ int main(void)
     fail_write = true;
     assert(zvp_photo_manage(&lut, PHOTO_LOCK, NULL, 0) != 0 && !zvp_photo_locked(&lut, 3));
     fail_write = false;
-    assert(!photo_unpack(&lut, &backup) && zvp_photo_locked(&lut, 3));
+    /* Exercise restore and rollback with hardware off. */
+    lut.active_sel = 0;
+    fail_write = true;
+    assert(zvp_photo_restore(&lut, &backup) == -EIO);
+    assert(!strcmp(lut.look_names[3], "New") && !zvp_photo_locked(&lut, 3));
+    fail_write = false;
+    assert(!zvp_photo_restore(&lut, &backup) && !lut.active_sel);
+    assert(!load_photo_bundle(&lut) && zvp_photo_locked(&lut, 3));
     assert(!strcmp(lut.look_names[3], "Night-1") && lut.favorite[3]);
     assert(normal.crc32 == before);
     backup.order[0] = backup.order[1];

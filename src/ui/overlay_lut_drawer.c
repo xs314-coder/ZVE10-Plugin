@@ -1,4 +1,6 @@
 #include "zvp_ui_internal.h"
+#include "../hal/zvp_hal.h"
+#include <errno.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -42,10 +44,12 @@ typedef struct zvp_lut_drawer_ctx {
 
     /* 微调收起态右下极轻无框 [★ 收藏] 浮键 (540, 338, 100, 40) */
     lv_obj_t *tools[4];
-    bool comparing, managing, naming;
+    bool comparing, managing, naming, pinned_a;
+    unsigned confirm;
     lv_obj_t *manager, *manager_title, *manager_keys;
     char edit_name[25];
     uint32_t ref_slot, ref_digest;
+    lv_obj_t *choose_a;
     lv_obj_t *photo_button;
     lv_obj_t *photo_label;
     lv_obj_t *photo_hint;
@@ -486,6 +490,7 @@ static bool end_compare(zvp_runtime_t *rt)
 
 static void photo_close_manager(void)
 {
+    s_drw.confirm = 0;
     s_drw.managing = false;
     s_drw.naming = false;
     set_obj_hidden(s_drw.manager, true);
@@ -498,6 +503,36 @@ static void photo_edit_title(void)
     zvp_ui_set_label_if_changed(s_drw.manager_title, title);
 }
 
+static bool photo_blocked(const zvp_lut_ctx_t *lut)
+{
+    if (!zvp_photo_locked(lut, lut->active_sel)) return false;
+    photo_notice(ZVP_TR("预设已锁定，请在管理中解锁","Unlock in Edit","Unlock in Edit","Unlock in Edit","Unlock in Edit","Unlock in Edit","Unlock in Edit"));
+    return true;
+}
+
+static int photo_card(zvp_lut_ctx_t *lut, bool restore)
+{
+    const char *dir = "A:/ZVP";
+    const char *path = "A:/ZVP/PRESET8.BIN";
+    zvp_shoot_state_t state = {0};
+    zvp_bridge_read_shoot_state(&state);
+    if (state.recording || zvp_runtime_is_power_quiescing()) return -EBUSY;
+    uint32_t mb = 0;
+    if (zvp_hal_fsys_get_free_mb_drv('A', &mb) || (!restore && !mb)) return -ENODEV;
+    zvp_photo_file_t file, verify;
+    size_t n = 0;
+    if (restore) {
+        int rc = zvp_hal_read_sd_file(path, &file, sizeof(file), &n);
+        if (rc || n != sizeof(file)) return -EINVAL;
+        return zvp_photo_restore(lut, &file);
+    }
+    int rc = zvp_photo_pack(lut, &file);
+    if (!rc) rc = zvp_hal_write_sd_file(dir, path, &file, sizeof(file));
+    if (!rc) rc = zvp_hal_read_sd_file(path, &verify, sizeof(verify), &n);
+    if (!rc && (n != sizeof(file) || memcmp(&file, &verify, n))) return -EIO;
+    return rc;
+}
+
 static void photo_manage_event(lv_event_t *e)
 {
     if (lv_event_get_code(e) != LV_EVENT_VALUE_CHANGED) return;
@@ -508,6 +543,27 @@ static void photo_manage_event(lv_event_t *e)
     const char *text = lv_buttonmatrix_get_button_text(keys, key);
     if (!text) return;
     int action;
+    int rc = 0;
+    if (s_drw.confirm) {
+        if (key != 1) {
+            photo_close_manager();
+            return;
+        }
+        unsigned confirmed = s_drw.confirm;
+        photo_close_manager();
+        if (confirmed == 5) {
+            if (photo_blocked(&rt->lut)) return;
+            rc = zvp_lut_reset_current_adjust(&rt->lut, false);
+            if (!rc) rc = zvp_lut_flush_pending_cfg(&rt->lut);
+        } else {
+            rc = photo_card(&rt->lut, confirmed == 7);
+        }
+        zvp_ui_overlay_lut_drawer_on_open(&rt->ui, rt);
+        zvp_ui_sync_overlay(&rt->ui);
+        photo_notice(rc ? ZVP_TR("操作失败，请检查存储卡和配置","Failed","Failed","Failed","Failed","Failed","Failed")
+                        : ZVP_TR("操作成功","Done","Done","Done","Done","Done","Done"));
+        return;
+    }
     if (s_drw.naming) {
         if (!strcmp(text, "X Cancel")) {
             photo_close_manager();
@@ -544,16 +600,26 @@ static void photo_manage_event(lv_event_t *e)
             lv_buttonmatrix_set_map(keys, alphabet);
             return;
         }
-        if (key == 3) {
+        if (key >= 8) {
             photo_close_manager();
             return;
         }
-        action = key == 1 ? PHOTO_UP : PHOTO_DOWN;
+        if (key >= 5) {
+            static const char *const confirm[] = {ZVP_TR("取消","Cancel","Cancel","Cancel","Cancel","Cancel","Cancel"),ZVP_TR("确认","Confirm","Confirm","Confirm","Confirm","Confirm","Confirm"),""};
+            const char *prompt = key == 5 ? ZVP_TR("重置当前配方的九项微调？","Reset adjustments?","Reset adjustments?","Reset adjustments?","Reset adjustments?","Reset adjustments?","Reset adjustments?") :
+                                 key == 6 ? ZVP_TR("覆盖 SD 卡 ZVP/PRESET8.BIN？","Replace SD backup?","Replace SD backup?","Replace SD backup?","Replace SD backup?","Replace SD backup?","Replace SD backup?") :
+                                            ZVP_TR("从 SD 卡恢复全部八套，含锁定项？","Replace all eight?","Replace all eight?","Replace all eight?","Replace all eight?","Replace all eight?","Replace all eight?");
+            s_drw.confirm = key;
+            zvp_ui_set_label_if_changed(s_drw.manager_title, prompt);
+            lv_buttonmatrix_set_map(keys, confirm);
+            return;
+        }
+        action = key == 1 ? PHOTO_UP : key == 2 ? PHOTO_DOWN : key == 3 ? PHOTO_TOP : PHOTO_LOCK;
     }
-    int rc = zvp_photo_manage(&rt->lut, action, s_drw.edit_name, 0);
+    rc = zvp_photo_manage(&rt->lut, action, s_drw.edit_name, 0);
     if (rc) {
         zvp_ui_set_label_if_changed(s_drw.manager_title,
-            ZVP_TR("未保存，请检查名称或位置","Failed","Failed","Failed","Failed","Failed","Failed"));
+            ZVP_TR("未保存，请检查锁定状态、名称或位置","Failed","Failed","Failed","Failed","Failed","Failed"));
         return;
     }
     photo_close_manager();
@@ -566,12 +632,12 @@ static void photo_open_manager(lv_event_t *e)
     if (lv_event_get_code(e) != LV_EVENT_CLICKED) return;
     zvp_runtime_t *rt = zvp_runtime_get();
     if (!rt || !rt->lut.photo_mode || !rt->lut.active_sel || !end_compare(rt)) return;
-    static const char *const actions[] = {
-        ZVP_TR("改名","Rename","Rename","Rename","Rename","Rename","Rename"),
-        ZVP_TR("上移","Up","Up","Up","Up","Up","Up"), "\n",
-        ZVP_TR("下移","Down","Down","Down","Down","Down","Down"),
-        ZVP_TR("取消","Cancel","Cancel","Cancel","Cancel","Cancel","Cancel"), ""
+    static const char *actions[] = {
+        ZVP_TR("改名","Rename","Rename","Rename","Rename","Rename","Rename"), ZVP_TR("上移","Up","Up","Up","Up","Up","Up"), ZVP_TR("下移","Down","Down","Down","Down","Down","Down"), "\n",
+        ZVP_TR("置顶","First","First","First","First","First","First"), ZVP_TR("锁定","Lock","Lock","Lock","Lock","Lock","Lock"), ZVP_TR("重置微调","Reset","Reset","Reset","Reset","Reset","Reset"), "\n",
+        ZVP_TR("备份到 SD","Backup","Backup","Backup","Backup","Backup","Backup"), ZVP_TR("从 SD 恢复","Restore","Restore","Restore","Restore","Restore","Restore"), ZVP_TR("取消","Cancel","Cancel","Cancel","Cancel","Cancel","Cancel"), ""
     };
+    actions[5] = zvp_photo_locked(&rt->lut, rt->lut.active_sel) ? ZVP_TR("解锁","Unlock","Unlock","Unlock","Unlock","Unlock","Unlock") : ZVP_TR("锁定","Lock","Lock","Lock","Lock","Lock","Lock");
     s_drw.managing = true;
     s_drw.naming = false;
     lv_buttonmatrix_set_map(s_drw.manager_keys, actions);
@@ -605,6 +671,18 @@ static void build_photo_manager(lv_obj_t *scr)
     set_obj_hidden(panel, true);
 }
 
+static void choose_reference(lv_event_t *e)
+{
+    if (lv_event_get_code(e) != LV_EVENT_CLICKED) return;
+    zvp_runtime_t *rt = zvp_runtime_get();
+    if (!rt || !rt->input.lut_drawer_open || s_drw.comparing ||
+        !s_drw.ref_slot || s_drw.ref_slot >= rt->lut.num_slots ||
+        s_drw.ref_digest != rt->lut.bundle_digest) return;
+    s_drw.pinned_a = false;
+    zvp_ui_lut_trigger_preview_slot(rt, s_drw.ref_slot, true, "keep_a");
+    zvp_ui_overlay_lut_drawer_on_open(&rt->ui, rt);
+}
+
 static void on_compare(lv_event_t *e)
 {
     lv_event_code_t code = lv_event_get_code(e);
@@ -621,8 +699,16 @@ static void on_compare(lv_event_t *e)
     if (!rt->input.lut_drawer_open || s_drw.comparing || !rt->lut.active_sel) return;
     if (key == 1u) {
         if (code == LV_EVENT_CLICKED) {
+            if (s_drw.pinned_a && s_drw.ref_digest == rt->lut.bundle_digest) {
+                s_drw.pinned_a = false;
+                zvp_ui_overlay_lut_drawer_refresh(&rt->ui, rt);
+                photo_notice(ZVP_TR("已取消固定 A","A released","A released","A released","A released","A released","A released"));
+                return;
+            }
+            s_drw.pinned_a = true;
             s_drw.ref_slot = rt->lut.active_sel;
             s_drw.ref_digest = rt->lut.bundle_digest;
+            zvp_ui_overlay_lut_drawer_refresh(&rt->ui, rt);
             char msg[96];
             snprintf(msg, sizeof(msg), "A: %s", rt->lut.look_names[s_drw.ref_slot]);
             photo_notice(msg);
@@ -641,15 +727,19 @@ static void on_compare(lv_event_t *e)
         if (end_compare(rt)) photo_notice(ZVP_TR("对比失败","Error","Error","Error","Error","Error","Error"));
         return;
     }
-    char msg[160];
-    snprintf(msg, sizeof(msg), "A: %s\nB: %s", rt->lut.look_names[ref],
-             rt->lut.look_names[rt->lut.active_sel]);
+    char msg[192];
+    snprintf(msg, sizeof(msg), "A: %s  %u%%\nB: %s  %u%%", rt->lut.look_names[ref],
+             ref ? rt->lut.adjust[ref].strength10 * 10u : 0u, rt->lut.look_names[rt->lut.active_sel],
+             rt->lut.adjust[rt->lut.active_sel].strength10 * 10u);
+    set_obj_hidden(s_drw.fine_dock, true);
+    set_obj_hidden(s_drw.choose_a, true);
     photo_notice(msg);
 }
 
 void zvp_ui_lut_trigger_preview_slot(zvp_runtime_t *rt, uint32_t sel, bool flush_now, const char *src)
 {
     if (!rt || sel >= rt->lut.num_slots || !end_compare(rt)) return;
+    uint32_t previous = rt->lut.active_sel;
     int rc = 0;
 #if ZVP_FEAT_PALETTE
     if (!zvp_palette_is_neutral(&rt->palette)) {
@@ -672,6 +762,12 @@ void zvp_ui_lut_trigger_preview_slot(zvp_runtime_t *rt, uint32_t sel, bool flush
     rc = zvp_lut_select_slot(&rt->lut, sel, flush_now, true);
 #endif
     if (rc == 0 && sel > 0u) {
+        if ((!s_drw.pinned_a || s_drw.ref_digest != rt->lut.bundle_digest) &&
+            previous && previous != sel && previous < rt->lut.num_slots) {
+            s_drw.pinned_a = false;
+            s_drw.ref_slot = previous;
+            s_drw.ref_digest = rt->lut.bundle_digest;
+        }
         s_drw.hint_slot = 0u;
         rt->lut_last_nonzero_sel = sel;
     }
@@ -719,6 +815,7 @@ static void toggle_cur_favorite(zvp_runtime_t *rt, uint32_t slot, const char *sr
 static void step_fine_param(zvp_runtime_t *rt, int delta, const char *src)
 {
     if (!rt || rt->lut.active_sel == 0u || rt->lut.active_sel >= rt->lut.num_slots) return;
+    if (photo_blocked(&rt->lut)) return;
     if ((uint32_t)s_drw.fine_param >= ZVP_DRW_FINE_COUNT) {
         s_drw.fine_param = ZVP_LUT_PARAM_STRENGTH;
     }
@@ -933,6 +1030,7 @@ static void on_fine_tile_clicked(lv_event_t *e)
 {
     zvp_runtime_t *rt = zvp_runtime_get();
     if (!rt || s_drw.sd_mode || rt->lut.active_sel == 0u) return;
+    if (photo_blocked(&rt->lut)) return;
     uint32_t idx = (uint32_t)(uintptr_t)lv_event_get_user_data(e);
     if (idx >= ZVP_DRW_FINE_COUNT) return;
     s_drw.top_expanded = false;
@@ -952,6 +1050,7 @@ static void on_single_reset_clicked(lv_event_t *e)
     (void)e;
     zvp_runtime_t *rt = zvp_runtime_get();
     if (!rt || rt->lut.active_sel == 0u || rt->lut.active_sel >= rt->lut.num_slots) return;
+    if (photo_blocked(&rt->lut)) return;
     int def_v = param_default_bound_val(&rt->lut, rt->lut.active_sel, s_drw.fine_param);
     (void)zvp_lut_set_param_value(&rt->lut, s_drw.fine_param, def_v);
     rt->lut_cfg_dirty_ms = zvp_monotonic_ms();
@@ -964,6 +1063,7 @@ static void on_group_reset_clicked(lv_event_t *e)
     (void)e;
     zvp_runtime_t *rt = zvp_runtime_get();
     if (!rt || rt->lut.active_sel == 0u || rt->lut.active_sel >= rt->lut.num_slots) return;
+    if (photo_blocked(&rt->lut)) return;
     if (!zvp_lut_slot_is_modified(&rt->lut, rt->lut.active_sel)) return;
     (void)zvp_lut_reset_current_adjust(&rt->lut, true);
     rt->lut_cfg_dirty_ms = 0u;
@@ -991,6 +1091,7 @@ static void apply_peeking_visibility(bool peeking)
     set_obj_hidden(s_drw.left_panel, peeking);
     set_obj_hidden(s_drw.fine_dock, peeking);
     if (peeking) {
+        set_obj_hidden(s_drw.choose_a, true);
         for (unsigned i = 0; i < 4; ++i) set_obj_hidden(s_drw.tools[i], true);
         set_obj_hidden(s_drw.photo_button, true);
         set_obj_hidden(s_drw.photo_hint, true);
@@ -1141,6 +1242,8 @@ void zvp_ui_overlay_lut_drawer_build(zvp_ui_t *ui, lv_obj_t *scr)
     lv_obj_clear_flag(s_drw.backdrop, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_add_event_cb(s_drw.backdrop, on_backdrop_clicked, LV_EVENT_CLICKED, NULL);
 
+    s_drw.choose_a = photo_key(s_drw.backdrop, 528, 64, 106, ZVP_TR("选用 A","Use A","Use A","Use A","Use A","Use A","Use A"), choose_reference, 0);
+    set_obj_hidden(s_drw.choose_a, true);
     s_drw.tools[0] = photo_key(s_drw.backdrop, 230, 338, 76, ZVP_TR("按原厂","Stock","Stock","Stock","Stock","Stock","Stock"), on_compare, 0);
     s_drw.tools[1] = photo_key(s_drw.backdrop, 308, 338, 70, ZVP_TR("设 A","Set A","Set A","Set A","Set A","Set A","Set A"), on_compare, 1);
     s_drw.tools[2] = photo_key(s_drw.backdrop, 380, 338, 78, ZVP_TR("按看 A","Hold A","Hold A","Hold A","Hold A","Hold A","Hold A"), on_compare, 2);
@@ -1499,7 +1602,7 @@ void zvp_ui_overlay_lut_drawer_on_open(zvp_ui_t *ui, zvp_runtime_t *rt)
 
 void zvp_ui_overlay_lut_drawer_refresh(zvp_ui_t *ui, zvp_runtime_t *rt)
 {
-    if (!ui || !rt || !s_drw.top_bar) return;
+    if (!ui || !rt || !s_drw.top_bar || s_drw.comparing) return;
 
     uint32_t nslots = (rt->lut.num_slots > 0u && rt->lut.num_slots <= ZVP_LUT_NUM_SLOTS)
                           ? rt->lut.num_slots
@@ -1701,7 +1804,14 @@ void zvp_ui_overlay_lut_drawer_refresh(zvp_ui_t *ui, zvp_runtime_t *rt)
     bool show_fine = (!s_drw.sd_mode && cur_sel > 0u);
     bool show_fav_float = show_fine && !s_drw.ruler_open && !s_drw.peeking;
     for (unsigned i = 0; i < 3; ++i) set_obj_hidden(s_drw.tools[i], !show_fav_float);
+    bool same_pack = s_drw.ref_digest == rt->lut.bundle_digest;
+    set_obj_hidden(s_drw.choose_a, !show_fav_float || !same_pack || !s_drw.ref_slot ||
+                   s_drw.ref_slot == cur_sel || s_drw.comparing || s_drw.top_expanded);
+    zvp_ui_set_label_if_changed(lv_obj_get_child(s_drw.tools[1], 0),
+        same_pack && s_drw.pinned_a ? ZVP_TR("解锁 A","Free A","Free A","Free A","Free A","Free A","Free A") : ZVP_TR("设 A","Set A","Set A","Set A","Set A","Set A","Set A"));
     set_obj_hidden(s_drw.tools[3], !show_fav_float || !rt->lut.photo_mode);
+    zvp_ui_set_label_if_changed(lv_obj_get_child(s_drw.tools[3], 0),
+        zvp_photo_locked(&rt->lut, cur_sel) ? ZVP_TR("已锁定","Locked","Locked","Locked","Locked","Locked","Locked") : ZVP_TR("管理","Edit","Edit","Edit","Edit","Edit","Edit"));
     set_obj_hidden(s_drw.btn_fav_float, !show_fav_float);
     if (show_fav_float) {
         bool is_fav = zvp_lut_is_favorite(&rt->lut, cur_sel);
@@ -1750,6 +1860,7 @@ void zvp_ui_overlay_lut_drawer_sync(zvp_ui_t *ui, zvp_runtime_t *rt, bool open)
         photo_close_manager();
         (void)end_compare(rt);
         s_drw.ref_slot = 0u;
+        s_drw.pinned_a = false;
         if (s_drw.drag_preview_pending) {
             (void)flush_drag_pending_preview(rt, zvp_monotonic_ms(), true);
         }
@@ -1952,6 +2063,7 @@ bool zvp_ui_overlay_lut_drawer_on_key(zvp_ui_t *ui, zvp_runtime_t *rt, uint32_t 
                 zvp_ui_lut_trigger_preview_slot(rt, s_drw.row_slots[r], true, "drawer_right_apply");
             }
             if (rt->lut.active_sel > 0u) {
+                if (photo_blocked(&rt->lut)) return true;
                 s_drw.ruler_open = true;
                 if ((uint32_t)s_drw.fine_param >= ZVP_DRW_FINE_COUNT) {
                     s_drw.fine_param = ZVP_LUT_PARAM_STRENGTH;
@@ -1971,6 +2083,7 @@ bool zvp_ui_overlay_lut_drawer_on_key(zvp_ui_t *ui, zvp_runtime_t *rt, uint32_t 
             focus_list_row_from_edge(ui, rt, (vis > 0u) ? (vis - 1u) : 0u, vis, s_drw.btn_top_cat, "drawer_off_up");
         } else if (act_mask & ZVP_ACT_NAV_RIGHT) {
             if (show_fine) {
+                if (photo_blocked(&rt->lut)) return true;
                 s_drw.ruler_open = true;
                 zvp_ui_set_focus_obj(ui, s_drw.fine_btns[s_drw.fine_param]);
                 zvp_ui_sync_overlay(ui);
