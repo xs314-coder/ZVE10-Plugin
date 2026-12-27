@@ -72,7 +72,25 @@ jobs:
             echo "Runtime patch exclusion applies only to CUSTOM." > runtime-patch-verify.log
           fi
           grep -Fq 'Profile=CUSTOM Enabled=[LUT;LUT_LEGACY_V1;COLOR_CAL;NATIVE_TOUCH;ASPECT;PB_FOCUS;SAFETY_SHUTTER;DOUBLE_EXP;ZOOM_LEVER]' cmake-arm-config.log
-          cmake --build build-arm --target zve10plugin -j"$(nproc)"
+          set -o pipefail
+          cmake --build build-arm --target zve10plugin -j"$(nproc)" 2>&1 | tee build-arm.log
+          if grep -E 'warning:.*(snprintf|executable stack)' build-arm.log; then
+            exit 1
+          fi
+
+      - name: Require a read-write, non-executable ARM stack
+        run: |
+          python3 - <<'PY'
+          from elftools.elf.elffile import ELFFile
+          from elftools.elf.constants import P_FLAGS
+
+          with open("build-arm/libzve10plugin.so", "rb") as stream:
+              flags = [s["p_flags"] for s in ELFFile(stream).iter_segments()
+                       if s["p_type"] == "PT_GNU_STACK"]
+          if flags != [P_FLAGS.PF_R | P_FLAGS.PF_W]:
+              raise SystemExit(f"Expected one RW PT_GNU_STACK, got {flags}")
+          print("PT_GNU_STACK: RW (6)")
+          PY
 
       - name: Verify ELF / ARMv7 soft-float / GLIBC <= 2.11.2 ABI
         run: |
