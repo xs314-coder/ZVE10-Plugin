@@ -41,6 +41,9 @@ typedef struct zvp_lut_drawer_ctx {
     lv_obj_t *ind_off;
 
     /* 微调收起态右下极轻无框 [★ 收藏] 浮键 (540, 338, 100, 40) */
+    lv_obj_t *tools[4];
+    bool comparing;
+    uint32_t ref_slot, ref_digest;
     lv_obj_t *photo_button;
     lv_obj_t *photo_label;
     lv_obj_t *photo_hint;
@@ -436,9 +439,88 @@ static void update_ruler_visual(const zvp_runtime_t *rt)
     }
 }
 
+static lv_obj_t *photo_key(lv_obj_t *parent, int x, int y, int w, const char *name,
+                           lv_event_cb_t cb, unsigned id)
+{
+    lv_obj_t *btn = lv_button_create(parent);
+    zvp_ui_style_frameless_item(btn);
+    lv_obj_set_pos(btn, x, y);
+    lv_obj_set_size(btn, w, 40);
+    lv_obj_set_style_bg_color(btn, ZVP_COLOR_BG_BLACK, 0);
+    lv_obj_set_style_bg_opa(btn, 172, 0);
+    lv_obj_t *label = zvp_ui_make_label(btn, name, &zvp_font_zh18, ZVP_COLOR_WHITE);
+    lv_obj_center(label);
+    lv_obj_add_event_cb(btn, cb, LV_EVENT_ALL, (void *)(uintptr_t)id);
+    return btn;
+}
+
+static void photo_notice(const char *text)
+{
+    s_drw.hint_until = zvp_monotonic_ms() + 3000u;
+    zvp_ui_set_label_if_changed(s_drw.photo_hint, text);
+    set_obj_hidden(s_drw.photo_hint, false);
+}
+
+static bool end_compare(zvp_runtime_t *rt)
+{
+    if (!s_drw.comparing) return true;
+    int rc = zvp_lut_restore_active_slot(&rt->lut);
+    if (rc) {
+        zvp_logf("[photo] restore preview rc=%d", rc);
+        photo_notice(ZVP_TR("恢复失败，请重试","Retry","Retry","Retry","Retry","Retry","Retry"));
+        return false;
+    }
+    s_drw.comparing = false;
+    s_drw.hint_slot = 0;
+    set_obj_hidden(s_drw.photo_hint, true);
+    return true;
+}
+
+static void on_compare(lv_event_t *e)
+{
+    lv_event_code_t code = lv_event_get_code(e);
+    if (code != LV_EVENT_PRESSED && code != LV_EVENT_RELEASED &&
+        code != LV_EVENT_PRESS_LOST && code != LV_EVENT_CLICKED) return;
+    zvp_runtime_t *rt = zvp_runtime_get();
+    if (!rt) return;
+    unsigned key = (unsigned)(uintptr_t)lv_event_get_user_data(e);
+    if (code == LV_EVENT_RELEASED || code == LV_EVENT_PRESS_LOST) {
+        if (s_drw.comparing && end_compare(rt) && rt->input.lut_drawer_open)
+            zvp_ui_overlay_lut_drawer_refresh(&rt->ui, rt);
+        return;
+    }
+    if (!rt->input.lut_drawer_open || s_drw.comparing || !rt->lut.active_sel) return;
+    if (key == 1u) {
+        if (code == LV_EVENT_CLICKED) {
+            s_drw.ref_slot = rt->lut.active_sel;
+            s_drw.ref_digest = rt->lut.bundle_digest;
+            char msg[96];
+            snprintf(msg, sizeof(msg), "A: %s", rt->lut.look_names[s_drw.ref_slot]);
+            photo_notice(msg);
+        }
+        return;
+    }
+    if (code != LV_EVENT_PRESSED) return;
+    uint32_t ref = key == 0u ? 0u : s_drw.ref_slot;
+    if (key && (!ref || ref >= rt->lut.num_slots || s_drw.ref_digest != rt->lut.bundle_digest ||
+                ref == rt->lut.active_sel)) {
+        photo_notice(ZVP_TR("先设 A，再选另一款","Set A","Set A","Set A","Set A","Set A","Set A"));
+        return;
+    }
+    s_drw.comparing = true;
+    if (zvp_lut_apply_temp_slot(&rt->lut, (int)ref)) {
+        if (end_compare(rt)) photo_notice(ZVP_TR("对比失败","Error","Error","Error","Error","Error","Error"));
+        return;
+    }
+    char msg[160];
+    snprintf(msg, sizeof(msg), "A: %s\nB: %s", rt->lut.look_names[ref],
+             rt->lut.look_names[rt->lut.active_sel]);
+    photo_notice(msg);
+}
+
 void zvp_ui_lut_trigger_preview_slot(zvp_runtime_t *rt, uint32_t sel, bool flush_now, const char *src)
 {
-    if (!rt || sel >= rt->lut.num_slots) return;
+    if (!rt || sel >= rt->lut.num_slots || !end_compare(rt)) return;
     int rc = 0;
 #if ZVP_FEAT_PALETTE
     if (!zvp_palette_is_neutral(&rt->palette)) {
@@ -475,6 +557,7 @@ void zvp_ui_lut_trigger_preview_slot(zvp_runtime_t *rt, uint32_t sel, bool flush
 static void close_drawer(zvp_runtime_t *rt, const char *src)
 {
     if (!rt) return;
+    if (!end_compare(rt)) return;
     zvp_input_set_lut_drawer_open(&rt->input, false);
     s_drw.top_expanded = false;
     s_drw.peeking = false;
@@ -779,6 +862,7 @@ static void apply_peeking_visibility(bool peeking)
     set_obj_hidden(s_drw.left_panel, peeking);
     set_obj_hidden(s_drw.fine_dock, peeking);
     if (peeking) {
+        for (unsigned i = 0; i < 3; ++i) set_obj_hidden(s_drw.tools[i], true);
         set_obj_hidden(s_drw.photo_button, true);
         set_obj_hidden(s_drw.photo_hint, true);
         set_obj_hidden(s_drw.btn_fav_float, true);
@@ -928,6 +1012,9 @@ void zvp_ui_overlay_lut_drawer_build(zvp_ui_t *ui, lv_obj_t *scr)
     lv_obj_clear_flag(s_drw.backdrop, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_add_event_cb(s_drw.backdrop, on_backdrop_clicked, LV_EVENT_CLICKED, NULL);
 
+    s_drw.tools[0] = photo_key(s_drw.backdrop, 230, 338, 76, ZVP_TR("按原厂","Stock","Stock","Stock","Stock","Stock","Stock"), on_compare, 0);
+    s_drw.tools[1] = photo_key(s_drw.backdrop, 308, 338, 70, ZVP_TR("设 A","Set A","Set A","Set A","Set A","Set A","Set A"), on_compare, 1);
+    s_drw.tools[2] = photo_key(s_drw.backdrop, 380, 338, 78, ZVP_TR("按看 A","Hold A","Hold A","Hold A","Hold A","Hold A","Hold A"), on_compare, 2);
     s_drw.photo_button = lv_button_create(s_drw.backdrop);
     zvp_ui_style_frameless_item(s_drw.photo_button);
     lv_obj_set_pos(s_drw.photo_button, 114, 338);
@@ -1482,6 +1569,7 @@ void zvp_ui_overlay_lut_drawer_refresh(zvp_ui_t *ui, zvp_runtime_t *rt)
     /* 3. [★ 收藏] 浮键与微调底栏/刻度条互斥刷新 */
     bool show_fine = (!s_drw.sd_mode && cur_sel > 0u);
     bool show_fav_float = show_fine && !s_drw.ruler_open && !s_drw.peeking;
+    for (unsigned i = 0; i < 3; ++i) set_obj_hidden(s_drw.tools[i], !show_fav_float);
     set_obj_hidden(s_drw.btn_fav_float, !show_fav_float);
     if (show_fav_float) {
         bool is_fav = zvp_lut_is_favorite(&rt->lut, cur_sel);
@@ -1527,6 +1615,8 @@ void zvp_ui_overlay_lut_drawer_sync(zvp_ui_t *ui, zvp_runtime_t *rt, bool open)
     if (!ui || !rt || !s_drw.top_bar) return;
 
     if (!open) {
+        (void)end_compare(rt);
+        s_drw.ref_slot = 0u;
         if (s_drw.drag_preview_pending) {
             (void)flush_drag_pending_preview(rt, zvp_monotonic_ms(), true);
         }
@@ -1584,6 +1674,10 @@ bool zvp_ui_overlay_lut_drawer_on_key(zvp_ui_t *ui, zvp_runtime_t *rt, uint32_t 
 {
     if (!ui || !rt || !rt->input.lut_drawer_open) {
         return false;
+    }
+    if (s_drw.comparing) {
+        (void)end_compare(rt);
+        return true;
     }
     lv_obj_t *cur = ui->focused_obj;
     rebuild_visible_rows(&rt->lut);
@@ -1810,7 +1904,7 @@ bool zvp_ui_overlay_lut_drawer_on_key(zvp_ui_t *ui, zvp_runtime_t *rt, uint32_t 
 void zvp_ui_overlay_lut_drawer_tick(zvp_runtime_t *rt, uint64_t now_ms)
 {
     if (!rt || !rt->input.lut_drawer_open) return;
-    if (!s_drw.hint_pinned && s_drw.hint_until && now_ms >= s_drw.hint_until) {
+    if (!s_drw.comparing && !s_drw.hint_pinned && s_drw.hint_until && now_ms >= s_drw.hint_until) {
         s_drw.hint_until = 0u;
         set_obj_hidden(s_drw.photo_hint, true);
     }

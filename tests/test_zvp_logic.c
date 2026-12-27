@@ -1538,6 +1538,27 @@ static void init_default_lut_ops(zvp_lut_platform_ops_t *ops)
 
 static int8_t test_sext7(uint32_t b);
 
+static void test_photo_compare(void)
+{
+    reset_mock_lut_hw_and_disk();
+    zvp_lut_platform_ops_t ops;
+    init_default_lut_ops(&ops);
+    zvp_lut_ctx_t ctx;
+    zvp_lut_init(&ctx, &ops);
+    assert(!zvp_lut_boot_activate(&ctx));
+    assert(!zvp_lut_select_slot(&ctx, 21u, true, true));
+    g_mock_lut_cfg_disk_len = 0;
+    uint32_t gen = g_mock_color_shm.generation;
+    assert(!zvp_lut_apply_temp_slot(&ctx, 3));
+    assert(g_mock_color_shm.generation == gen + 1u);
+    assert(ctx.active_sel == 21u && !ctx.cfg_dirty);
+    assert(!zvp_lut_restore_active_slot(&ctx));
+    assert(!zvp_lut_apply_temp_slot(&ctx, 0));
+    assert(!zvp_lut_restore_active_slot(&ctx));
+    assert(zvp_lut_apply_temp_slot(&ctx, (int)ctx.num_slots) == -EINVAL);
+    assert(ctx.active_sel == 21u && !ctx.cfg_dirty && !g_mock_lut_cfg_disk_len);
+}
+
 static void test_lut_core_and_bundle(void)
 {
     reset_mock_lut_hw_and_disk();
@@ -11993,6 +12014,7 @@ int main(void)
     test_aspect_ratio_layout_and_state();
 #endif
 #if ZVP_FEAT_LUT
+    test_photo_compare();
     test_lut_core_and_bundle();
     test_lut_param_bounds_and_set_value();
     test_lut_grain_soft_and_v2_migration();
