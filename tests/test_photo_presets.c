@@ -1,0 +1,73 @@
+#include <assert.h>
+#include "../src/zvp_lut.c"
+
+static uint8_t v2[ZVP_LUT_BUNDLE_MAX_BYTES];
+static zvp_lut_ctx_t lut;
+static zvp_lut_cfg_disk_t normal, photo;
+static int read_mock(const char *path, void *buf, size_t cap, size_t *size)
+{
+    if (!strcmp(path, ZVP_LUT_BUNDLE_PATH)) {
+        *size = lut.ops.default_bundle_len;
+        assert(*size <= cap);
+        memcpy(buf, v2, *size);
+        return 0;
+    }
+    assert(cap >= sizeof(photo));
+    *size = sizeof(photo);
+    memcpy(buf, !strcmp(path, ZVP_LUT_CFG_PATH) ? &normal : &photo, *size);
+    return 0;
+}
+
+static int write_mock(const char *dir, const char *path, const void *buf, size_t size)
+{
+    assert(!strcmp(dir, ZVP_LUT_DIR_PATH) && size == sizeof(photo));
+    assert(!strcmp(path, ZVP_LUT_CFG_PATH) || !strcmp(path, "/setting/zvp/photo8.cfg"));
+    memcpy(!strcmp(path, ZVP_LUT_CFG_PATH) ? &normal : &photo, buf, size);
+    return 0;
+}
+
+int main(void)
+{
+    FILE *fp = fopen("assets/lut/zvp_default.zplook", "rb");
+    assert(fp);
+    size_t n = fread(v2, 1, sizeof(v2), fp);
+    fclose(fp);
+    zvp_lut_platform_ops_t ops = { .default_bundle_data = v2, .default_bundle_len = n,
+        .read_file = read_mock, .atomic_write_file = write_mock };
+    zvp_lut_init(&lut, &ops);
+    assert(!zvp_lut_load_bundle_and_cfg(&lut));
+    lut.adjust[1].strength10 = 3;
+    assert(!save_cfg_to_disk(&lut));
+    uint32_t before = normal.crc32;
+    v2[n-1] ^= 1;
+    assert(load_photo_bundle(&lut) != 0 && !lut.photo_mode);
+    v2[n-1] ^= 1;
+    assert(!load_photo_bundle(&lut) && lut.num_slots == 9 && lut.photo_mode);
+    const int params[8][8] = {
+        {7,0,-1,1,0,0,0,0}, {7,-1,-2,1,0,0,-1,0},
+        {8,1,-2,0,1,0,0,1}, {7,0,-2,1,0,0,-1,0},
+        {7,0,-1,1,0,0,0,0}, {8,1,-2,1,0,1,1,0},
+        {9,1,-2,-1,0,0,1,0}, {7,-1,-2,1,1,0,-1,0}
+    };
+    for (unsigned s = 1; s <= 8; ++s) {
+        const int *p = params[s-1];
+        zvp_lut_adjust_t a = lut.adjust[s];
+        assert(a.strength10 == p[0] && a.contrast == p[1] && a.highlights == p[2]);
+        assert(a.shadows == p[3] && a.fade == p[4] && a.saturation == p[5]);
+        assert(lut.sharpness[s] == p[6] && lut.grain[s] == p[7] && !lut.soft[s]);
+        assert(!zvp_lut_slot_is_modified(&lut, s));
+        assert(zvp_photo_hint(&lut, s) && !strncmp(lut.look_ids[s], "photo-", 6));
+    }
+    assert(!zvp_photo_hint(&lut, 0) && !zvp_photo_hint(&lut, 9));
+    lut.active_sel = 3;
+    lut.adjust[3].strength10 = 5;
+    bool fav = false;
+    assert(!zvp_lut_toggle_favorite(&lut, 3, &fav) && fav);
+    assert(!save_cfg_to_disk(&lut) && normal.crc32 == before);
+    assert(!zvp_lut_load_bundle_and_cfg(&lut) && !lut.photo_mode);
+    assert(lut.adjust[1].strength10 == 3 && !lut.favorite_count);
+    assert(!load_photo_bundle(&lut) && lut.active_sel == 3 && lut.favorite[3]);
+    assert(lut.adjust[3].strength10 == 5 && lut.adjust[2].strength10 == 7);
+    puts("Photo P01-P08: defaults, hints, invalid CRC, isolated edits and favorites passed");
+    return 0;
+}
