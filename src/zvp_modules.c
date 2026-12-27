@@ -1,3 +1,4 @@
+#include <stdio.h>
 #include <string.h>
 #include "zvp_module.h"
 #include "zvp_runtime.h"
@@ -15,7 +16,6 @@
 #endif
 #if ZVP_FEAT_WIFI_SHELL || ZVP_FEAT_CRAW
 #include "../src/hal/zvp_hal.h"
-#include <stdio.h>
 #endif
 
 /* ============================================================================

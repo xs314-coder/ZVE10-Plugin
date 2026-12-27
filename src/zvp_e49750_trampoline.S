@@ -49,3 +49,5 @@ zvp_pbf_e49750_tramp:
 .hidden zvp_pbf_e49750_resume
 zvp_pbf_e49750_resume:
     .word 0
+
+.section .note.GNU-stack,"",%progbits
