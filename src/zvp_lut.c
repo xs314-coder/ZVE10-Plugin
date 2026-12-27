@@ -830,7 +830,7 @@ static void load_cfg_from_disk(zvp_lut_ctx_t *ctx)
 
 static int photo_save(zvp_lut_ctx_t *ctx);
 
-static int save_cfg_to_disk(zvp_lut_ctx_t *ctx)
+static int write_config(zvp_lut_ctx_t *ctx)
 {
     if (!ctx || !ctx->ops.atomic_write_file || !ctx->bundle_ready) {
         return -ENOSYS;
@@ -869,10 +869,15 @@ static int save_cfg_to_disk(zvp_lut_ctx_t *ctx)
 
     int rc = ctx->ops.atomic_write_file(ZVP_LUT_DIR_PATH, ZVP_LUT_CFG_PATH, cfg, sizeof(*cfg));
     free(cfg);
+    return rc;
+}
+
+static int save_cfg_to_disk(zvp_lut_ctx_t *ctx)
+{
+    if (!ctx) return -EINVAL;
+    int rc = write_config(ctx);
     ctx->last_cfg_rc = rc;
-    if (rc == 0) {
-        ctx->cfg_dirty = false;
-    }
+    ctx->cfg_dirty = rc != 0;
     return rc;
 }
 
@@ -2091,7 +2096,7 @@ int zvp_photo_pack(const zvp_lut_ctx_t *ctx, zvp_photo_file_t *out)
     return 0;
 }
 
-static int photo_unpack(zvp_lut_ctx_t *ctx, const zvp_photo_file_t *f)
+static int photo_validate(const zvp_lut_ctx_t *ctx, const zvp_photo_file_t *f)
 {
     if (!ctx || !ctx->photo_mode || !f || ctx->num_slots != PHOTO_COUNT+1 ||
         f->magic != 0x3150385au || f->digest != ctx->bundle_digest ||
@@ -2107,6 +2112,59 @@ static int photo_unpack(zvp_lut_ctx_t *ctx, const zvp_photo_file_t *f)
             !zvp_lut_soft_valid(f->slots[i].soft)) return -EINVAL;
         seen |= 1u << id;
     }
+    return 0;
+}
+
+#define PHOTO_CARD_DIR "A:/ZVP"
+#define PHOTO_PRIMARY PHOTO_CARD_DIR "/PRESET8.BIN"
+#define PHOTO_PREVIOUS PHOTO_CARD_DIR "/PRESET8.BAK"
+
+int zvp_photo_read_backup(const zvp_lut_ctx_t *ctx, const zvp_photo_io_t *io,
+                          zvp_photo_file_t *out, bool previous)
+{
+    if (!io || !io->read || !out) return -EINVAL;
+    size_t n = 0;
+    int rc = io->read(previous ? PHOTO_PREVIOUS : PHOTO_PRIMARY, out, sizeof(*out), &n);
+    if (rc) return rc;
+    if (n != sizeof(*out)) return -EBADMSG;
+    return photo_validate(ctx, out) ? -EBADMSG : 0;
+}
+
+static int photo_write_verified(const zvp_photo_io_t *io, const char *path,
+                                const zvp_photo_file_t *file)
+{
+    int rc = io->write(PHOTO_CARD_DIR, path, file, sizeof(*file));
+    if (rc) return rc;
+    zvp_photo_file_t check;
+    size_t n = 0;
+    rc = io->read(path, &check, sizeof(check), &n);
+    if (rc) return rc;
+    return n == sizeof(check) && !memcmp(file, &check, sizeof(check)) ? 0 : -EIO;
+}
+
+int zvp_photo_backup(const zvp_lut_ctx_t *ctx, const zvp_photo_io_t *io)
+{
+    if (!io || !io->read || !io->write) return -EINVAL;
+    zvp_photo_file_t next, old;
+    int rc = zvp_photo_pack(ctx, &next);
+    if (rc || photo_validate(ctx, &next)) return -EINVAL;
+    rc = zvp_photo_read_backup(ctx, io, &old, false);
+    if (!rc) {
+        if (!memcmp(&old, &next, sizeof(old))) return 0;
+        rc = photo_write_verified(io, PHOTO_PREVIOUS, &old);
+        if (rc) return rc;
+    } else if (rc == -EBADMSG) {
+        /* Never rotate a damaged primary over a working previous copy. */
+        if (zvp_photo_read_backup(ctx, io, &old, true)) return -EBADMSG;
+    } else if (rc != -ENOENT) {
+        return rc;
+    }
+    return photo_write_verified(io, PHOTO_PRIMARY, &next);
+}
+
+static int photo_unpack(zvp_lut_ctx_t *ctx, const zvp_photo_file_t *f)
+{
+    if (photo_validate(ctx, f)) return -EINVAL;
     ctx->photo_locks = f->locks;
     ctx->active_sel = f->selected;
     memcpy(ctx->photo_order, f->order, PHOTO_COUNT);
@@ -2600,11 +2658,8 @@ int zvp_lut_select_slot(zvp_lut_ctx_t *ctx, uint32_t sel, bool persist_cfg, bool
         (void)sync_hw_effects(ctx, 0u, 0u, false);
         ctx->active_sel = 0u;
         ctx->last_apply_rc = 0;
-        if (persist_cfg) {
-            (void)save_cfg_to_disk(ctx);
-        } else {
-            ctx->cfg_dirty = true;
-        }
+        ctx->cfg_dirty = true;
+        if (persist_cfg && save_cfg_to_disk(ctx)) return ctx->last_cfg_rc;
         snprintf(ctx->last_msg, sizeof(ctx->last_msg), "%s", ZVP_TR("已关闭滤镜 · 保持原厂成像", "Filter OFF · Stock look", "Tắt lọc · Màu gốc", "フィルタ切 · 純正画質", "ปิดฟิลเตอร์ · สีเดิมกล้อง", "Filter OFF · Warna asli", "已關閉濾鏡 · 保持原廠成像"));
         return 0;
     }
@@ -2624,11 +2679,8 @@ int zvp_lut_select_slot(zvp_lut_ctx_t *ctx, uint32_t sel, bool persist_cfg, bool
     if (refresh_ui_preview) {
         refresh_preview_if_needed(ctx, sel);
     }
-    if (persist_cfg) {
-        (void)save_cfg_to_disk(ctx);
-    } else {
-        ctx->cfg_dirty = true;
-    }
+    ctx->cfg_dirty = true;
+    if (persist_cfg && save_cfg_to_disk(ctx)) return ctx->last_cfg_rc;
 
     if (sel == 0u) {
         snprintf(ctx->last_msg, sizeof(ctx->last_msg), ZVP_TR("已关闭滤镜 (preview rc=%d)", "Filter OFF (preview rc=%d)", "Tắt lọc (xem thử %d)", "フィルタ切 (preview rc=%d)", "ปิดฟิลเตอร์ (พรีวิว rc=%d)", "Filter OFF (preview rc=%d)", "已關閉濾鏡 (preview rc=%d)"), ctx->last_preview.rc);
@@ -3709,6 +3761,44 @@ int zvp_lut_apply_temp_slot(zvp_lut_ctx_t *ctx, int sel)
         return arc;
     }
     refresh_preview_if_needed(ctx, target);
+    return 0;
+}
+
+/* A temporary look may already be active when a later preview step fails. */
+static int compare_apply(zvp_lut_ctx_t *ctx, unsigned slot)
+{
+    int rc = zvp_lut_apply_temp_slot(ctx, (int)slot);
+    if (rc) return rc;
+    if (ctx->ops.refresh_preview && ctx->last_preview.rc) return ctx->last_preview.rc;
+    if (ctx->applied_grain != (slot ? ctx->grain[slot] : 0u) ||
+        ctx->applied_soft != (slot ? ctx->soft[slot] : 0u)) return -EIO;
+    return 0;
+}
+
+int zvp_lut_begin_compare(zvp_lut_ctx_t *ctx, unsigned slot)
+{
+    if (!ctx || !ctx->bundle_ready || slot >= ctx->num_slots) return -EINVAL;
+    if (ctx->comparing || ctx->preview_hold) return -EBUSY;
+    ctx->comparing = true;
+    ctx->compare_failures = 0;
+    return compare_apply(ctx, slot);
+}
+
+int zvp_lut_finish_compare(zvp_lut_ctx_t *ctx, uint64_t now_ms, bool manual)
+{
+    if (!ctx) return -EINVAL;
+    if (!ctx->comparing) return 0;
+    if (ctx->preview_hold || (!manual && ctx->compare_failures &&
+        (ctx->compare_failures >= 3u || now_ms < ctx->compare_retry_ms))) return -EAGAIN;
+    int rc = compare_apply(ctx, ctx->active_sel);
+    if (rc) {
+        if (ctx->compare_failures < 3u) ++ctx->compare_failures;
+        ctx->compare_retry_ms = now_ms + 500u;
+        return rc;
+    }
+    ctx->comparing = false;
+    ctx->compare_failures = 0;
+    ctx->compare_retry_ms = 0;
     return 0;
 }
 

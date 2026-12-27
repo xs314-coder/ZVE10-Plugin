@@ -243,6 +243,9 @@ typedef struct zvp_lut_ctx {
     uint8_t  active_embed_kind; /* 0=外置, 1=内置V2默认, 2=内置富士12, 3=内置阿莱10, 4=内置V1经典 */
     bool     hook_installed;
     bool     cfg_dirty;
+    bool     comparing;
+    uint8_t  compare_failures;
+    uint64_t compare_retry_ms;
 
     /* 三级独立微调草稿会话与取消回滚快照 */
     bool                 fine_editing;
@@ -337,6 +340,13 @@ typedef struct {
 } zvp_photo_file_t;
 bool zvp_photo_locked(const zvp_lut_ctx_t *ctx, unsigned s);
 int zvp_photo_pack(const zvp_lut_ctx_t *ctx, zvp_photo_file_t *out);
+typedef struct {
+    int (*read)(const char *, void *, size_t, size_t *);
+    int (*write)(const char *, const char *, const void *, size_t);
+} zvp_photo_io_t;
+int zvp_photo_backup(const zvp_lut_ctx_t *ctx, const zvp_photo_io_t *io);
+int zvp_photo_read_backup(const zvp_lut_ctx_t *ctx, const zvp_photo_io_t *io,
+                          zvp_photo_file_t *out, bool previous);
 int zvp_photo_restore(zvp_lut_ctx_t *ctx, const zvp_photo_file_t *file);
 int zvp_photo_manage(zvp_lut_ctx_t *ctx, int action, const char *name, unsigned mr);
 int zvp_photo_toggle(zvp_lut_ctx_t *ctx);
@@ -409,6 +419,8 @@ int  zvp_lut_apply_palette_override(zvp_lut_ctx_t *ctx,
  *   - zvp_lut_restore_active_slot() 直接按 ctx->active_sel 刷回原状态。 */
 int  zvp_lut_apply_temp_slot(zvp_lut_ctx_t *ctx, int sel);
 int  zvp_lut_restore_active_slot(zvp_lut_ctx_t *ctx);
+int  zvp_lut_begin_compare(zvp_lut_ctx_t *ctx, unsigned slot);
+int  zvp_lut_finish_compare(zvp_lut_ctx_t *ctx, uint64_t now_ms, bool manual);
 
 /* 只读获取 LIRO 内核 SHM 的 live_hits 帧计数（供临时切槽后等待滤镜生效） */
 uint32_t zvp_lut_get_live_hits(const zvp_lut_ctx_t *ctx);
