@@ -4,12 +4,22 @@
 static uint8_t v2[ZVP_LUT_BUNDLE_MAX_BYTES];
 static zvp_lut_ctx_t lut;
 static zvp_lut_cfg_disk_t normal, photo;
+static uint8_t library[65536];
+static size_t used;
+static bool fail_write;
 static int read_mock(const char *path, void *buf, size_t cap, size_t *size)
 {
     if (!strcmp(path, ZVP_LUT_BUNDLE_PATH)) {
         *size = lut.ops.default_bundle_len;
         assert(*size <= cap);
         memcpy(buf, v2, *size);
+        return 0;
+    }
+    if (!strcmp(path, PHOTO_LIBRARY)) {
+        if (!used) return -ENOENT;
+        assert(cap >= used);
+        *size = used;
+        memcpy(buf, library, used);
         return 0;
     }
     assert(cap >= sizeof(photo));
@@ -20,7 +30,15 @@ static int read_mock(const char *path, void *buf, size_t cap, size_t *size)
 
 static int write_mock(const char *dir, const char *path, const void *buf, size_t size)
 {
-    assert(!strcmp(dir, ZVP_LUT_DIR_PATH) && size == sizeof(photo));
+    assert(!strcmp(dir, ZVP_LUT_DIR_PATH));
+    if (!strcmp(path, PHOTO_LIBRARY)) {
+        if (fail_write) return -EIO;
+        assert(size <= sizeof(library));
+        memcpy(library, buf, size);
+        used = size;
+        return 0;
+    }
+    assert(size == sizeof(photo));
     assert(!strcmp(path, ZVP_LUT_CFG_PATH) || !strcmp(path, "/setting/zvp/photo8.cfg"));
     memcpy(!strcmp(path, ZVP_LUT_CFG_PATH) ? &normal : &photo, buf, size);
     return 0;
@@ -87,6 +105,20 @@ int main(void)
     v2[n-1] ^= 1;
     assert(!zvp_photo_toggle(&lut) && !lut.photo_mode && lut.active_sel == 0);
     assert(lut.adjust[1].strength10 == 3 && !lut.favorite_count && normal.crc32 == before);
+    assert(!load_photo_bundle(&lut));
+    assert(lut.active_sel == 3 && lut.photo_order[2] == 3);
+    assert(!zvp_photo_manage(&lut, PHOTO_RENAME, "Night-1", 0));
+    assert(!zvp_photo_manage(&lut, PHOTO_UP, NULL, 0));
+    assert(lut.photo_order[1] == 3 && lut.photo_order[2] == 2);
+    assert(!load_photo_bundle(&lut) && !strcmp(lut.look_names[3], "Night-1"));
+    assert(lut.photo_order[1] == 3 && lut.favorite[3] && lut.adjust[3].strength10 == 5);
+    fail_write = true;
+    assert(zvp_photo_manage(&lut, PHOTO_DOWN, NULL, 0) != 0 && lut.photo_order[1] == 3);
+    fail_write = false;
+    assert(zvp_photo_manage(&lut, PHOTO_DELETE, NULL, 0) != 0);
+    assert(zvp_photo_manage(&lut, PHOTO_RENAME, "", 0) != 0);
+    assert(!zvp_photo_manage(&lut, PHOTO_DOWN, NULL, 0));
+    assert(lut.photo_order[2] == 3 && normal.crc32 == before);
     puts("Photo P01-P08: defaults, hints, invalid CRC, isolated edits and favorites passed");
     return 0;
 }

@@ -237,6 +237,7 @@ typedef struct zvp_lut_ctx {
     bool     initialized;
     bool     bundle_ready;
     bool     photo_mode;
+    uint8_t  photo_order[ZVP_LUT_VISIBLE_LOOKS];
     bool     bundle_from_embedded;
     uint8_t  active_embed_kind; /* 0=外置, 1=内置V2默认, 2=内置富士12, 3=内置阿莱10, 4=内置V1经典 */
     bool     hook_installed;
@@ -320,6 +321,8 @@ uint32_t zvp_lut_eval_dyn_coef8(const zvp_lut_slot_packet_t *pkt,
                                 int16_t out_coef[8]);
 
 /* 上层生命周期与控制接口 */
+enum { PHOTO_RENAME, PHOTO_UP, PHOTO_DOWN, PHOTO_DELETE };
+int zvp_photo_manage(zvp_lut_ctx_t *ctx, int action, const char *name, unsigned mr);
 int zvp_photo_toggle(zvp_lut_ctx_t *ctx);
 const char *zvp_photo_hint(const zvp_lut_ctx_t *ctx, uint32_t s);
 int zvp_photo_default(const zvp_lut_ctx_t *ctx, uint32_t s, zvp_lut_param_t p);

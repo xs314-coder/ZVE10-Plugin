@@ -2000,6 +2000,103 @@ static void photo_crc(uint8_t *data, size_t size)
     for (unsigned j = 0; j < 4; ++j) data[size - 4u + j] = (uint8_t)(crc >> (8u*j));
 }
 
+#define PHOTO_LIBRARY ZVP_LUT_DIR_PATH "/photo.idx"
+
+typedef struct {
+    uint32_t magic;
+    uint8_t order[ZVP_LUT_VISIBLE_LOOKS];
+    char names[ZVP_LUT_VISIBLE_LOOKS][ZVP_LUT_NAME_BYTES];
+    uint32_t crc;
+} photo_index_t;
+
+static int photo_read_index(const zvp_lut_ctx_t *ctx, photo_index_t *idx)
+{
+    size_t size = 0;
+    int rc = ctx->ops.read_file ? ctx->ops.read_file(PHOTO_LIBRARY, idx, sizeof(*idx), &size) : -ENOENT;
+    if (rc == -ENOENT) {
+        memset(idx, 0, sizeof(*idx));
+        idx->magic = 0x3158505a;
+        for (unsigned i = 0; i < ZVP_LUT_VISIBLE_LOOKS; ++i) idx->order[i] = (uint8_t)(i+1);
+        return 0;
+    }
+    if (rc) return rc;
+    if (size != sizeof(*idx) || idx->magic != 0x3158505a ||
+        idx->crc != zvp_lut_crc32(idx, offsetof(photo_index_t, crc))) return -EINVAL;
+    bool seen[ZVP_LUT_NUM_SLOTS] = {false};
+    for (unsigned i = 0; i < ZVP_LUT_VISIBLE_LOOKS; ++i) {
+        uint8_t id = idx->order[i];
+        if (!id || id > ZVP_LUT_VISIBLE_LOOKS || seen[id]) return -EINVAL;
+        seen[id] = true;
+        if (idx->names[i][0] && validate_utf8_cstr((const uint8_t *)idx->names[i],
+                sizeof(idx->names[i]), NULL, 0u)) return -EINVAL;
+    }
+    return 0;
+}
+
+static void photo_show_index(zvp_lut_ctx_t *ctx, const photo_index_t *idx)
+{
+    unsigned n = 0;
+    for (unsigned i = 0; i < ZVP_LUT_VISIBLE_LOOKS; ++i) {
+        unsigned id = idx->order[i];
+        if (id >= ctx->num_slots) continue;
+        ctx->photo_order[n++] = (uint8_t)id;
+        if (idx->names[id-1][0])
+            memcpy(ctx->look_names[id], idx->names[id-1], ZVP_LUT_NAME_BYTES);
+    }
+}
+
+static int photo_load_index(zvp_lut_ctx_t *ctx)
+{
+    photo_index_t *idx = malloc(sizeof(*idx));
+    if (!idx) return -ENOMEM;
+    int rc = photo_read_index(ctx, idx);
+    if (!rc) photo_show_index(ctx, idx);
+    free(idx);
+    return rc;
+}
+
+int zvp_photo_manage(zvp_lut_ctx_t *ctx, int action, const char *name, unsigned mr)
+{
+    if (!ctx || !ctx->photo_mode || !ctx->ops.atomic_write_file) return -EINVAL;
+    unsigned s = ctx->active_sel;
+    if (!s || s >= ctx->num_slots) return -EINVAL;
+    (void)mr;
+    photo_index_t *idx = malloc(sizeof(*idx));
+    if (!idx) return -ENOMEM;
+    int rc = photo_read_index(ctx, idx);
+    if (rc) goto done;
+    if (action == PHOTO_RENAME) {
+        if (!name || !*name || strlen(name) >= ZVP_LUT_NAME_BYTES) {
+            rc = -EINVAL;
+            goto done;
+        }
+        char *dst = idx->names[s-1];
+        memset(dst, 0, ZVP_LUT_NAME_BYTES);
+        memcpy(dst, name, strlen(name));
+        rc = validate_utf8_cstr((const uint8_t *)dst, ZVP_LUT_NAME_BYTES, NULL, 0);
+        if (rc) goto done;
+    } else if (action == PHOTO_UP || action == PHOTO_DOWN) {
+        int i = 0;
+        while (i < (int)ZVP_LUT_VISIBLE_LOOKS && idx->order[i] != s) ++i;
+        int j = i + (action == PHOTO_UP ? -1 : 1);
+        if (j < 0 || j >= (int)ctx->num_slots-1) {
+            rc = -ERANGE;
+            goto done;
+        }
+        idx->order[i] = idx->order[j];
+        idx->order[j] = (uint8_t)s;
+    } else {
+        rc = -EINVAL;
+        goto done;
+    }
+    idx->crc = zvp_lut_crc32(idx, offsetof(photo_index_t, crc));
+    rc = ctx->ops.atomic_write_file(ZVP_LUT_DIR_PATH, PHOTO_LIBRARY, idx, sizeof(*idx));
+    if (!rc) photo_show_index(ctx, idx);
+done:
+    free(idx);
+    return rc;
+}
+
 static int load_photo_bundle(zvp_lut_ctx_t *ctx)
 {
     const uint8_t *src = ctx->ops.default_bundle_data;
@@ -2049,7 +2146,7 @@ static int load_photo_bundle(zvp_lut_ctx_t *ctx)
         ctx->grain[s] = photo_presets[s-1].grain;
     }
     load_cfg_from_disk(ctx);
-    return 0;
+    return photo_load_index(ctx);
 }
 
 /* Stage on the heap so a missing source or failed selection leaves the
