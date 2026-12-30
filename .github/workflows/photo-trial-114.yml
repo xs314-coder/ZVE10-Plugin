@@ -61,6 +61,17 @@ jobs:
           echo "arm_args=-DZVP_PROFILE=CUSTOM $FEATURES -DZVP_LANG_EN=OFF -DZVP_LANG_VI=OFF -DZVP_LANG_JA=OFF -DZVP_LANG_TH=OFF -DZVP_LANG_ID=OFF -DZVP_LANG_TW=OFF" >> "$GITHUB_OUTPUT"
           echo "short_sha=$(git rev-parse --short=7 HEAD)" >> "$GITHUB_OUTPUT"
 
+      - name: Ensure stdio declarations and non-executable stack for this profile
+        run: |
+          cat >> CMakeLists.txt <<'CMAKE'
+
+          set_property(SOURCE src/zvp_modules.c APPEND PROPERTY COMPILE_OPTIONS -include stdio.h)
+          if(TARGET zve10plugin)
+            target_link_options(zve10plugin PRIVATE -Wl,-z,noexecstack)
+            target_compile_options(zve10plugin PRIVATE "$<$<COMPILE_LANGUAGE:C>:-Werror=trampolines>" "$<$<COMPILE_LANGUAGE:C>:-Werror=implicit-function-declaration>")
+          endif()
+          CMAKE
+
       - name: Run host unit tests (ctest)
         run: |
           cmake -G Ninja -B build-host -DZVP_BUILD_HOST_TESTS=ON ${{ steps.flags.outputs.common_args }}
@@ -97,6 +108,8 @@ jobs:
           LANG_CODE: zh
           SHORT_SHA: ${{ steps.flags.outputs.short_sha }}
         run: |
+          arm-linux-gnueabi-readelf -W -l build-arm/libzve10plugin.so | grep -E 'GNU_STACK .* RW ' > stack.txt
+          cat stack.txt
           mkdir -p dist
           cp build-arm/libzve10plugin.so dist/libzve10plugin.so
           (cd dist && sha256sum libzve10plugin.so > SHA256SUMS.txt)
@@ -121,6 +134,7 @@ jobs:
 
           ARM compile flags:
           $(cat arm-defs.txt)
+          $(cat stack.txt)
           ABI Verification:
           $(cat abi-verify.log)
           EOF
